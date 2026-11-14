@@ -24,10 +24,13 @@ function integrationBadge(status: IntegrationStatus['status']) {
   if (status === 'VALID') return 'border-emerald-200 bg-emerald-50 text-emerald-800';
   if (status === 'PENDING') return 'border-amber-200 bg-amber-50 text-amber-800';
   if (status === 'NOT_CONFIGURED') return 'border-slate-200 bg-slate-50 text-slate-700';
+  if (status === 'CONNECTION_ERROR' || status === 'PERMISSION_DENIED') return 'border-orange-200 bg-orange-50 text-orange-800';
   return 'border-rose-200 bg-rose-50 text-rose-800';
 }
 
 export default function SettingsSection() {
+  const [apiHealthOpen, setApiHealthOpen] = useState(false);
+  const [apiHealthClosing, setApiHealthClosing] = useState(false);
   const [settingsUnlocked, setSettingsUnlocked] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
@@ -64,6 +67,12 @@ export default function SettingsSection() {
   const [integrationValidatingAll, setIntegrationValidatingAll] = useState(false);
   const [integrationError, setIntegrationError] = useState('');
   const [integrationNotice, setIntegrationNotice] = useState('');
+  const [integrationNoticeTone, setIntegrationNoticeTone] = useState<'success' | 'warning'>('success');
+  const apiHealthTriggerRef = useRef<HTMLButtonElement>(null);
+  const apiHealthDialogRef = useRef<HTMLDivElement>(null);
+  const apiHealthCloseRef = useRef<HTMLButtonElement>(null);
+  const apiHealthWasOpenRef = useRef(false);
+  const apiHealthCloseTimerRef = useRef<number | null>(null);
 
   const [oauthLoading, setOauthLoading] = useState(true);
   const [recaptchaLoading, setRecaptchaLoading] = useState(true);
@@ -120,6 +129,7 @@ export default function SettingsSection() {
       const status = await eventApi.validateIntegration(provider);
       setIntegrationStatuses(current => ({ ...current, [provider]: status }));
       setIntegrationNotice(`${integrationCards.find(card => card.provider === provider)?.name || provider}: ${status.message}`);
+      setIntegrationNoticeTone(status.status === 'VALID' ? 'success' : 'warning');
     } catch (caught) {
       setIntegrationError(caught instanceof Error ? caught.message : 'Integration validation could not be completed.');
     } finally {
@@ -135,13 +145,85 @@ export default function SettingsSection() {
       const statuses = await eventApi.validateAllIntegrations();
       setIntegrationStatuses(Object.fromEntries(statuses.map(status => [status.provider, status])));
       const validCount = statuses.filter(status => status.status === 'VALID').length;
-      setIntegrationNotice(`Validated ${statuses.length} integrations; ${validCount} provider checks passed.`);
+      const needsAttention = statuses.length - validCount;
+      setIntegrationNotice(`Validated ${statuses.length} integrations; ${validCount} passed${needsAttention ? ` and ${needsAttention} need attention` : ''}.`);
+      setIntegrationNoticeTone(needsAttention ? 'warning' : 'success');
     } catch (caught) {
       setIntegrationError(caught instanceof Error ? caught.message : 'Integration validation could not be completed.');
     } finally {
       setIntegrationValidatingAll(false);
     }
   };
+
+  const closeApiHealth = useCallback(() => {
+    if (apiHealthClosing) return;
+    setApiHealthClosing(true);
+    apiHealthCloseTimerRef.current = window.setTimeout(() => {
+      setApiHealthOpen(false);
+      setApiHealthClosing(false);
+      apiHealthCloseTimerRef.current = null;
+    }, 180);
+  }, [apiHealthClosing]);
+
+  const apiHealthIndicator = (() => {
+    const statuses = integrationCards.map(({ provider }) => integrationStatuses[provider]?.status);
+    if (statuses.some(status => status && ['INVALID', 'EXPIRED', 'CONNECTION_ERROR', 'PERMISSION_DENIED', 'UNKNOWN_ERROR'].includes(status))) {
+      return { label: 'Issues detected', color: 'bg-rose-500' };
+    }
+    if (statuses.every(status => status === 'VALID')) return { label: 'All healthy', color: 'bg-emerald-500' };
+    if (statuses.some(status => status === 'PENDING')) return { label: 'Needs review', color: 'bg-amber-400' };
+    return { label: 'Not checked', color: 'bg-slate-400' };
+  })();
+
+  useEffect(() => {
+    if (!apiHealthOpen) {
+      if (apiHealthWasOpenRef.current) {
+        apiHealthWasOpenRef.current = false;
+        apiHealthTriggerRef.current?.focus();
+      }
+      return undefined;
+    }
+    apiHealthWasOpenRef.current = true;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const focusTimer = window.setTimeout(() => apiHealthCloseRef.current?.focus(), 0);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeApiHealth();
+      } else if (event.key === 'Tab') {
+        const dialog = apiHealthDialogRef.current;
+        if (!dialog) return;
+        const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ));
+        if (focusable.length === 0) {
+          event.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [apiHealthOpen, closeApiHealth]);
+
+  useEffect(() => () => {
+    if (apiHealthCloseTimerRef.current !== null) window.clearTimeout(apiHealthCloseTimerRef.current);
+  }, []);
 
   const verifyPin = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -609,6 +691,113 @@ export default function SettingsSection() {
     </form>
   </div>;
 
+  const apiHealthDialog = apiHealthOpen && <div
+    className={`fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 p-3 backdrop-blur-[2px] transition-opacity duration-200 sm:p-6 ${apiHealthClosing ? 'opacity-0' : 'opacity-100'}`}
+    role="presentation"
+    onMouseDown={event => {
+      if (event.target === event.currentTarget) closeApiHealth();
+    }}
+  >
+    <div
+      ref={apiHealthDialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="api-health-title"
+      aria-describedby="api-health-description"
+      tabIndex={-1}
+      className={`flex max-h-[min(90vh,900px)] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-white/70 bg-[#FAF9F5] shadow-2xl transition-[transform,opacity] duration-200 ${apiHealthClosing ? 'translate-y-2 scale-[0.98] opacity-0' : 'translate-y-0 scale-100 opacity-100'}`}
+    >
+      <header className="flex items-start justify-between gap-4 border-b border-[#E2E3DF] bg-white px-4 py-4 sm:px-6">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#94A3B8]">Administrator diagnostics</p>
+          <h2 id="api-health-title" className="mt-1 text-xl font-black text-[#10203B] sm:text-2xl">API Health</h2>
+          <p id="api-health-description" className="mt-1 text-sm leading-5 text-[#64748B]">
+            Safe provider checks. Credentials and private provider responses are never shown.
+          </p>
+        </div>
+        <button
+          ref={apiHealthCloseRef}
+          type="button"
+          className="shrink-0 rounded-lg p-2 text-[#64748B] transition hover:bg-slate-100 hover:text-[#10203B] focus:outline-none focus:ring-2 focus:ring-[#315A8A]"
+          onClick={closeApiHealth}
+          aria-label="Close API Health dialog"
+        >
+          <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="h-5 w-5">
+            <path d="m5 5 10 10M15 5 5 15" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+          </svg>
+        </button>
+      </header>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E3DF] bg-white px-4 py-3 sm:px-6">
+        <div className="flex items-center gap-2 text-sm text-[#64748B]" aria-live="polite">
+          {integrationValidatingAll
+            ? <><span className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-[#315A8A] border-t-transparent" /> Validating all {integrationCards.length} integrations…</>
+            : integrationLoading
+              ? 'Refreshing current statuses…'
+              : integrationNotice || 'Review the latest integration status or run a fresh check.'}
+        </div>
+        <button
+          type="button"
+          className="inline-flex items-center gap-2 rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:cursor-wait disabled:opacity-60"
+          onClick={() => void runAllIntegrationValidations()}
+          disabled={integrationValidatingAll || integrationValidating !== null}
+        >
+          {integrationValidatingAll && <span aria-hidden="true" className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />}
+          {integrationValidatingAll ? 'Validating…' : 'Validate All'}
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5" aria-busy={integrationValidatingAll || integrationLoading}>
+        {integrationError && <p role="alert" className="mb-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">
+          {integrationError}{' '}
+          <button type="button" className="font-bold underline" onClick={() => void loadIntegrationStatuses()}>Retry</button>
+        </p>}
+        {integrationNotice && !integrationError && !integrationValidatingAll && <p
+          role="status"
+          className={`mb-3 rounded-lg border p-3 text-sm ${integrationNoticeTone === 'success' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}
+        >{integrationNotice}</p>}
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {integrationCards.map(({ provider, name }) => {
+            const status = integrationStatuses[provider];
+            const checkedTime = status?.lastChecked ? new Date(status.lastChecked) : null;
+            const validating = integrationValidatingAll || integrationValidating === provider;
+            return <article
+              key={provider}
+              className={`flex min-w-0 flex-col rounded-xl border bg-white p-4 shadow-sm transition-shadow hover:shadow-md ${integrationValidatingAll ? 'border-[#CBD5E1]' : 'border-[#E2E3DF]'}`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <h3 className="text-sm font-bold leading-5 text-[#10203B]">{name}</h3>
+                <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-1 text-[10px] font-bold uppercase tracking-wide ${status ? integrationBadge(status.status) : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
+                  {validating && <span aria-hidden="true" className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-current border-t-transparent" />}
+                  {validating ? 'Checking' : status?.status.replaceAll('_', ' ') || 'Not checked'}
+                </span>
+              </div>
+              <p className="mt-2 text-xs text-[#475569]">
+                Configuration: <strong>{status ? (status.configured ? 'Ready' : 'Not ready') : 'Unknown'}</strong>
+              </p>
+              {provider === 'firebase_messaging' && <p className="mt-1 text-xs text-[#475569]">
+                Frontend config/VAPID: <strong>{firebaseWebConfigReady ? 'Ready' : 'Missing or invalid'}</strong>
+              </p>}
+              <p className="mt-2 flex-1 text-xs leading-5 text-[#64748B]">{status?.message || 'Integration status has not been loaded.'}</p>
+              {status?.troubleshooting && <p className="mt-1 text-[11px] leading-4 text-[#64748B]">{status.troubleshooting}</p>}
+              <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
+                <span className="text-[10px] leading-4 text-[#64748B]">
+                  Checked {checkedTime && !Number.isNaN(checkedTime.getTime()) ? checkedTime.toLocaleString() : 'never'}
+                </span>
+                <button
+                  type="button"
+                  className="shrink-0 rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#334155] transition hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#315A8A] disabled:cursor-wait disabled:opacity-50"
+                  onClick={() => void runIntegrationValidation(provider)}
+                  disabled={integrationValidatingAll || integrationValidating !== null}
+                >
+                  {integrationValidating === provider ? 'Checking…' : 'Validate'}
+                </button>
+              </div>
+            </article>;
+          })}
+        </div>
+      </div>
+    </div>
+  </div>;
+
   if (!settingsUnlocked) return <>
     <main className="mx-auto mt-10 max-w-md rounded-2xl border border-[#E2E3DF] bg-white p-6 shadow-sm">
       <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#94A3B8]">Administrator settings</p>
@@ -640,63 +829,25 @@ export default function SettingsSection() {
 
   return <>
     <section className="mt-6 space-y-5">
-    <header><p className="text-xs font-bold uppercase tracking-[0.16em] text-[#94A3B8]">Administrator settings</p><h1 className="mt-1 text-2xl font-black text-[#10203B]">Settings</h1><p className="mt-2 text-sm text-[#64748B]">Persistent controls supported by the application. Google OAuth and reCAPTCHA are enforced by the backend.</p></header>
-
-    <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="font-bold text-[#10203B]">API Integration Health</h2>
-          <p className="mt-1 text-sm leading-6 text-[#64748B]">Provider checks never expose credentials. Some integrations can only be verified during a real sign-in or delivery.</p>
-        </div>
-        <button
-          type="button"
-          className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
-          onClick={() => void runAllIntegrationValidations()}
-          disabled={integrationValidatingAll || integrationValidating !== null}
-        >
-          {integrationValidatingAll ? 'Validating…' : 'Validate All'}
-        </button>
-      </div>
-      {integrationLoading && <p role="status" className="mt-4 text-sm text-[#64748B]">Refreshing integration statuses…</p>}
-      <div className="mt-4 grid gap-3">
-        {integrationCards.map(({ provider, name }) => {
-          const status = integrationStatuses[provider];
-          const checkedTime = status?.lastChecked ? new Date(status.lastChecked) : null;
-          return <article key={provider} className="rounded-xl border border-[#E2E3DF] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-semibold text-[#10203B]">{name}</h3>
-              <span className={`rounded-full border px-2.5 py-1 text-xs font-bold ${status ? integrationBadge(status.status) : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
-                {status?.status.replaceAll('_', ' ') || 'NOT CHECKED'}
-              </span>
-            </div>
-            <p className="mt-2 text-sm text-[#334155]">
-              {provider === 'firebase_messaging' ? 'Backend/provider configuration' : 'Configuration readiness'}:{' '}
-              <strong>{status ? (status.configured ? 'Ready' : 'Not ready') : 'Loading'}</strong>
-            </p>
-            {provider === 'firebase_messaging' && <p className="mt-1 text-sm text-[#334155]">
-              This frontend Firebase configuration and VAPID key: <strong>{firebaseWebConfigReady ? 'Ready' : 'Missing or invalid'}</strong>
-            </p>}
-            <p className="mt-1 text-sm leading-6 text-[#64748B]">{status?.message || 'Integration status has not been loaded.'}</p>
-            {status?.troubleshooting && <p className="mt-1 text-xs leading-5 text-[#64748B]">Next step: {status.troubleshooting}</p>}
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-[#64748B]">
-                Last checked: {checkedTime && !Number.isNaN(checkedTime.getTime()) ? checkedTime.toLocaleString() : 'Never'}
-              </span>
-              <button
-                type="button"
-                className="rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
-                onClick={() => void runIntegrationValidation(provider)}
-                disabled={integrationValidatingAll || integrationValidating !== null}
-              >
-                {integrationValidating === provider ? 'Validating…' : 'Validate'}
-              </button>
-            </div>
-          </article>;
-        })}
-      </div>
-      {integrationError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{integrationError} <button className="ml-2 font-bold underline" onClick={() => void loadIntegrationStatuses()}>Retry</button></p>}
-      {integrationNotice && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{integrationNotice}</p>}
-    </div>
+    <header className="flex flex-wrap items-center justify-between gap-4">
+      <div><p className="text-xs font-bold uppercase tracking-[0.16em] text-[#94A3B8]">Administrator settings</p><h1 className="mt-1 text-2xl font-black text-[#10203B]">Settings</h1><p className="mt-2 text-sm text-[#64748B]">Persistent controls supported by the application. Google OAuth and reCAPTCHA are enforced by the backend.</p></div>
+      <button
+        ref={apiHealthTriggerRef}
+        type="button"
+        onClick={() => {
+          setApiHealthClosing(false);
+          setApiHealthOpen(true);
+          if (!Object.keys(integrationStatuses).length && !integrationLoading) void loadIntegrationStatuses();
+        }}
+        className="inline-flex items-center gap-2 rounded-xl border border-[#CBD5E1] bg-white px-4 py-2.5 text-sm font-bold text-[#10203B] shadow-sm transition hover:border-[#94A3B8] hover:shadow focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2"
+        aria-haspopup="dialog"
+        aria-expanded={apiHealthOpen}
+      >
+        <span aria-hidden="true" className={`h-2.5 w-2.5 rounded-full ${apiHealthIndicator.color}`} />
+        API Health
+        <span className="sr-only">: {apiHealthIndicator.label}</span>
+      </button>
+    </header>
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
       <h2 className="font-bold text-[#10203B]">Google OAuth</h2>
@@ -968,5 +1119,6 @@ export default function SettingsSection() {
     </div>
     </section>
     {emailCodeDialog}
+    {apiHealthDialog}
   </>;
 }
