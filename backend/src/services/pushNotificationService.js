@@ -4,6 +4,7 @@ import { getMessaging } from 'firebase-admin/messaging';
 import { env } from '../config/env.js';
 import { PushDevice, User, UserProfile } from '../models/index.js';
 import { firebaseWebConfigStatus, pushNotificationsSettingStatus } from './systemSettingsService.js';
+import { assertFirebaseMessagingReady } from './integrationValidationService.js';
 import { AppError, ValidationError } from '../utils/errors.js';
 
 const TOKEN_ALGORITHM = 'aes-256-gcm';
@@ -118,8 +119,9 @@ export async function sendAnnouncementPush(announcement) {
   if (!status.available) throw new AppError(503, 'Push notification settings are temporarily unavailable.');
   if (!status.configured) return { status: 'not_configured', sent: 0, failed: 0 };
   if (!status.enabled) return { status: 'disabled', sent: 0, failed: 0 };
+  await assertFirebaseMessagingReady();
   const messaging = messagingClient();
-  if (!messaging) return { status: 'not_configured', sent: 0, failed: 0 };
+  if (!messaging) throw new AppError(503, 'Firebase Cloud Messaging could not be initialized with the configured credentials.');
 
   const roles = announcement.audience === 'all' ? ['student', 'faculty'] : [announcement.audience];
   const profiles = await UserProfile.find({ role: { $in: roles } }).select('userId').lean();

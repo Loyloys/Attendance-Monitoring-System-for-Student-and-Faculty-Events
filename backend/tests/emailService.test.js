@@ -45,7 +45,9 @@ test('email status lists exact missing delivery configuration', () => {
 test('email delivery is reported successful only when SMTP accepts the recipient', async () => {
   __setEmailConfigForTests(configuredEmail);
   let delivered = false;
+  let verified = 0;
   __setEmailTransportFactory(() => ({
+    verify: async () => { verified += 1; return true; },
     sendMail: async (message) => {
       delivered = true;
       return { accepted: [message.to] };
@@ -54,8 +56,9 @@ test('email delivery is reported successful only when SMTP accepts the recipient
   try {
     await sendActionEmail({ to: 'person@example.test', subject: 'Test', text: 'Test message' });
     assert.equal(delivered, true);
+    assert.equal(verified, 1, 'SMTP authentication is verified before delivery');
 
-    __setEmailTransportFactory(() => ({ sendMail: async () => ({ accepted: [] }) }));
+    __setEmailTransportFactory(() => ({ verify: async () => true, sendMail: async () => ({ accepted: [] }) }));
     await assert.rejects(
       sendActionEmail({ to: 'person@example.test', subject: 'Test', text: 'Test message' }),
       (error) => error.status === 503 && /could not be confirmed/.test(error.message),

@@ -3,7 +3,7 @@ import * as controller from '../controllers/adminController.js';
 import { requireAuthentication } from '../middleware/authentication.js';
 import { requireAdmin } from '../middleware/admin.js';
 import { requireAdminSettingsAccess, requireAdminSettingsChange } from '../middleware/adminSettingsAccess.js';
-import { adminSettingsPinLimiter, emailActionLimiter } from '../middleware/rateLimits.js';
+import { adminSettingsPinLimiter, emailActionLimiter, integrationValidationLimiter } from '../middleware/rateLimits.js';
 import { asyncRoute } from '../utils/errors.js';
 
 const router = Router();
@@ -16,6 +16,10 @@ router.post('/admin/settings/access/verify-pin/', adminSettingsPinLimiter, async
 router.post('/admin/settings/access/send-code/', emailActionLimiter, asyncRoute(controller.sendAdminSettingsEmailCodeController));
 router.post('/admin/settings/access/verify-code/', asyncRoute(controller.verifyAdminSettingsEmailCodeController));
 router.use('/admin/settings', requireAdminSettingsAccess);
+router.get('/admin/settings/integrations/', asyncRoute(controller.integrationStatuses));
+router.get('/admin/settings/integrations/:provider/', asyncRoute(controller.integrationStatus));
+router.post('/admin/settings/integrations/:provider/validate/', integrationValidationLimiter, asyncRoute(controller.validateIntegrationController));
+router.post('/admin/settings/integrations/validate-all/', integrationValidationLimiter, asyncRoute(controller.validateAllIntegrationsController));
 router.get('/admin/state/', asyncRoute(controller.state));
 router.get('/admin/audit-log/', asyncRoute(controller.auditLog));
 router.get('/admin/settings/google-oauth/', asyncRoute(controller.googleOAuthSettings));

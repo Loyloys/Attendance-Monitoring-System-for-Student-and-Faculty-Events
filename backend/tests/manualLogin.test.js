@@ -56,6 +56,7 @@ function stubEmailDelivery() {
     isProduction: false,
   });
   __setEmailTransportFactory(() => ({
+    verify: async () => true,
     sendMail: async (message) => ({ accepted: [message.to] }),
   }));
 }
@@ -216,6 +217,7 @@ test('setup link can be resent by an admin and a consumed token cannot be reused
     isProduction: false,
   });
   __setEmailTransportFactory(() => ({
+    verify: async () => true,
     // Capture the email body (which embeds the single-use link) without sending
     // anything or logging credentials, hashes, or email contents.
     sendMail: async (message) => {
@@ -271,6 +273,7 @@ test('expired setup links are refused and unconfigured email reports accurately'
   let capturedText = '';
   stubEmailDelivery();
   __setEmailTransportFactory(() => ({
+    verify: async () => true,
     sendMail: async (message) => {
       capturedText = String(message.text || '');
       return { accepted: [message.to] };

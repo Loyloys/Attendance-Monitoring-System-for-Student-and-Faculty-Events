@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { eventApi, type FirebaseWebConfig } from '../../data/eventApi';
+import { eventApi, type FirebaseWebConfig, type IntegrationProvider, type IntegrationStatus } from '../../data/eventApi';
 import { parseFirebaseWebConfig, serializeFirebaseWebConfig } from '../../data/firebaseWebConfig';
 
 const defaultFirebaseWebConfig: FirebaseWebConfig = {
@@ -11,6 +11,22 @@ const defaultFirebaseWebConfig: FirebaseWebConfig = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
   vapidKey: import.meta.env.VITE_FIREBASE_VAPID_KEY || '',
 };
+const integrationCards: Array<{ provider: IntegrationProvider; name: string }> = [
+  { provider: 'google_oauth', name: 'Google OAuth' },
+  { provider: 'google_calendar', name: 'Google Calendar' },
+  { provider: 'firebase_messaging', name: 'Firebase Cloud Messaging' },
+  { provider: 'recaptcha', name: 'Google reCAPTCHA' },
+  { provider: 'smtp', name: 'SMTP Email' },
+  { provider: 'mongodb', name: 'MongoDB' },
+];
+
+function integrationBadge(status: IntegrationStatus['status']) {
+  if (status === 'VALID') return 'border-emerald-200 bg-emerald-50 text-emerald-800';
+  if (status === 'PENDING') return 'border-amber-200 bg-amber-50 text-amber-800';
+  if (status === 'NOT_CONFIGURED') return 'border-slate-200 bg-slate-50 text-slate-700';
+  return 'border-rose-200 bg-rose-50 text-rose-800';
+}
+
 export default function SettingsSection() {
   const [settingsUnlocked, setSettingsUnlocked] = useState(false);
   const [pinInput, setPinInput] = useState('');
@@ -42,6 +58,12 @@ export default function SettingsSection() {
   const [pushSettingAvailable, setPushSettingAvailable] = useState(false);
   const [firebaseWebConfigInput, setFirebaseWebConfigInput] = useState(() => serializeFirebaseWebConfig(defaultFirebaseWebConfig));
   const [firebaseWebConfigConfigured, setFirebaseWebConfigConfigured] = useState(false);
+  const [integrationStatuses, setIntegrationStatuses] = useState<Partial<Record<IntegrationProvider, IntegrationStatus>>>({});
+  const [integrationLoading, setIntegrationLoading] = useState(false);
+  const [integrationValidating, setIntegrationValidating] = useState<IntegrationProvider | null>(null);
+  const [integrationValidatingAll, setIntegrationValidatingAll] = useState(false);
+  const [integrationError, setIntegrationError] = useState('');
+  const [integrationNotice, setIntegrationNotice] = useState('');
 
   const [oauthLoading, setOauthLoading] = useState(true);
   const [recaptchaLoading, setRecaptchaLoading] = useState(true);
@@ -75,6 +97,50 @@ export default function SettingsSection() {
     setEmailCodeError('');
     setEmailCodePurpose('settings_change');
     return new Promise<boolean>(resolve => { emailCodeResolver.current = resolve; });
+  };
+
+  const loadIntegrationStatuses = useCallback(async () => {
+    setIntegrationLoading(true);
+    setIntegrationError('');
+    try {
+      const statuses = await eventApi.integrationStatuses();
+      setIntegrationStatuses(Object.fromEntries(statuses.map(status => [status.provider, status])));
+    } catch (caught) {
+      setIntegrationError(caught instanceof Error ? caught.message : 'Integration statuses could not be loaded.');
+    } finally {
+      setIntegrationLoading(false);
+    }
+  }, []);
+
+  const runIntegrationValidation = async (provider: IntegrationProvider) => {
+    setIntegrationValidating(provider);
+    setIntegrationError('');
+    setIntegrationNotice('');
+    try {
+      const status = await eventApi.validateIntegration(provider);
+      setIntegrationStatuses(current => ({ ...current, [provider]: status }));
+      setIntegrationNotice(`${integrationCards.find(card => card.provider === provider)?.name || provider}: ${status.message}`);
+    } catch (caught) {
+      setIntegrationError(caught instanceof Error ? caught.message : 'Integration validation could not be completed.');
+    } finally {
+      setIntegrationValidating(null);
+    }
+  };
+
+  const runAllIntegrationValidations = async () => {
+    setIntegrationValidatingAll(true);
+    setIntegrationError('');
+    setIntegrationNotice('');
+    try {
+      const statuses = await eventApi.validateAllIntegrations();
+      setIntegrationStatuses(Object.fromEntries(statuses.map(status => [status.provider, status])));
+      const validCount = statuses.filter(status => status.status === 'VALID').length;
+      setIntegrationNotice(`Validated ${statuses.length} integrations; ${validCount} provider checks passed.`);
+    } catch (caught) {
+      setIntegrationError(caught instanceof Error ? caught.message : 'Integration validation could not be completed.');
+    } finally {
+      setIntegrationValidatingAll(false);
+    }
   };
 
   const verifyPin = async (event: React.FormEvent) => {
@@ -251,7 +317,21 @@ export default function SettingsSection() {
     void loadMapPicker();
     void loadCalendar();
     void loadPushNotifications();
-  }, [settingsUnlocked, loadOauth, loadRecaptcha, loadMapPicker, loadCalendar, loadPushNotifications]);
+    void loadIntegrationStatuses();
+  }, [settingsUnlocked, loadOauth, loadRecaptcha, loadMapPicker, loadCalendar, loadPushNotifications, loadIntegrationStatuses]);
+
+  useEffect(() => {
+    if (!settingsUnlocked) return undefined;
+    const refresh = () => {
+      if (document.visibilityState === 'visible') void loadIntegrationStatuses();
+    };
+    const interval = window.setInterval(refresh, 60_000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [settingsUnlocked, loadIntegrationStatuses]);
 
   useEffect(() => {
     if (!settingsUnlocked) return;
@@ -561,6 +641,62 @@ export default function SettingsSection() {
   return <>
     <section className="mt-6 space-y-5">
     <header><p className="text-xs font-bold uppercase tracking-[0.16em] text-[#94A3B8]">Administrator settings</p><h1 className="mt-1 text-2xl font-black text-[#10203B]">Settings</h1><p className="mt-2 text-sm text-[#64748B]">Persistent controls supported by the application. Google OAuth and reCAPTCHA are enforced by the backend.</p></header>
+
+    <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="font-bold text-[#10203B]">API Integration Health</h2>
+          <p className="mt-1 text-sm leading-6 text-[#64748B]">Provider checks never expose credentials. Some integrations can only be verified during a real sign-in or delivery.</p>
+        </div>
+        <button
+          type="button"
+          className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
+          onClick={() => void runAllIntegrationValidations()}
+          disabled={integrationValidatingAll || integrationValidating !== null}
+        >
+          {integrationValidatingAll ? 'Validating…' : 'Validate All'}
+        </button>
+      </div>
+      {integrationLoading && <p role="status" className="mt-4 text-sm text-[#64748B]">Refreshing integration statuses…</p>}
+      <div className="mt-4 grid gap-3">
+        {integrationCards.map(({ provider, name }) => {
+          const status = integrationStatuses[provider];
+          const checkedTime = status?.lastChecked ? new Date(status.lastChecked) : null;
+          return <article key={provider} className="rounded-xl border border-[#E2E3DF] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-semibold text-[#10203B]">{name}</h3>
+              <span className={`rounded-full border px-2.5 py-1 text-xs font-bold ${status ? integrationBadge(status.status) : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
+                {status?.status.replaceAll('_', ' ') || 'NOT CHECKED'}
+              </span>
+            </div>
+            <p className="mt-2 text-sm text-[#334155]">
+              {provider === 'firebase_messaging' ? 'Backend/provider configuration' : 'Configuration readiness'}:{' '}
+              <strong>{status ? (status.configured ? 'Ready' : 'Not ready') : 'Loading'}</strong>
+            </p>
+            {provider === 'firebase_messaging' && <p className="mt-1 text-sm text-[#334155]">
+              This frontend Firebase configuration and VAPID key: <strong>{firebaseWebConfigReady ? 'Ready' : 'Missing or invalid'}</strong>
+            </p>}
+            <p className="mt-1 text-sm leading-6 text-[#64748B]">{status?.message || 'Integration status has not been loaded.'}</p>
+            {status?.troubleshooting && <p className="mt-1 text-xs leading-5 text-[#64748B]">Next step: {status.troubleshooting}</p>}
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-[#64748B]">
+                Last checked: {checkedTime && !Number.isNaN(checkedTime.getTime()) ? checkedTime.toLocaleString() : 'Never'}
+              </span>
+              <button
+                type="button"
+                className="rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
+                onClick={() => void runIntegrationValidation(provider)}
+                disabled={integrationValidatingAll || integrationValidating !== null}
+              >
+                {integrationValidating === provider ? 'Validating…' : 'Validate'}
+              </button>
+            </div>
+          </article>;
+        })}
+      </div>
+      {integrationError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{integrationError} <button className="ml-2 font-bold underline" onClick={() => void loadIntegrationStatuses()}>Retry</button></p>}
+      {integrationNotice && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{integrationNotice}</p>}
+    </div>
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
       <h2 className="font-bold text-[#10203B]">Google OAuth</h2>

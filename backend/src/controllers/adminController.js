@@ -34,6 +34,12 @@ import {
   verifyAdminSettingsEmailCode,
   verifyAdminSettingsPin,
 } from '../services/adminSettingsAccessService.js';
+import {
+  getIntegrationStatus,
+  getIntegrationStatuses,
+  validateAllIntegrations,
+  validateIntegration,
+} from '../services/integrationValidationService.js';
 
 export async function state(request, response) {
   response.json(await adminState());
@@ -46,6 +52,22 @@ export async function importLegacyBrowserState(request, response) {
 // AD003: who changed whose role, and when.
 export async function auditLog(request, response) {
   response.json(await listAuditLog(request.query));
+}
+
+export async function integrationStatuses(request, response) {
+  response.json(await getIntegrationStatuses({ userId: request.user?._id }));
+}
+
+export async function integrationStatus(request, response) {
+  response.json(await getIntegrationStatus(request.params.provider, { userId: request.user?._id }));
+}
+
+export async function validateIntegrationController(request, response) {
+  response.json(await validateIntegration(request.params.provider, { userId: request.user?._id }, { force: true }));
+}
+
+export async function validateAllIntegrationsController(request, response) {
+  response.json(await validateAllIntegrations({ userId: request.user?._id }, { force: true }));
 }
 
 export async function createUser(request, response) {

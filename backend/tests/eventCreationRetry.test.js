@@ -235,6 +235,7 @@ test('Google Calendar sync does not create duplicate Calendar entries after a re
           json: async () => ({ id: 'gcal_calendar_event_12345', htmlLink: 'https://calendar.google.com/calendar/event?eid=gcal_12345' }),
         };
       }
+      if (method === 'GET') return { ok: true, status: 200, json: async () => ({ items: [] }) };
     }
     return originalFetch(url, options);
   };
