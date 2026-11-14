@@ -84,6 +84,12 @@ Backend secrets are read only by the backend. No backend secret is exposed throu
 
 Administrator Settings asks for `SU_PIN` before displaying settings. Each setting change also requires a short-lived email code sent to `SU_EMAIL`; configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and `PUBLIC_APP_URL` (and SMTP credentials when required) for delivery. To reset a forgotten PIN, verify the code sent to `SU_EMAIL`, change `SU_PIN` in `backend/.env`, and restart the backend. The login page's public reCAPTCHA status remains available before sign-in.
 
+### API Integration Health
+
+After unlocking Administrator Settings with `SU_PIN`, use **API Integration Health** to check Google OAuth, Google Calendar, Firebase Cloud Messaging, reCAPTCHA, SMTP, and MongoDB. Results are cached briefly in memory and refreshed automatically; manual checks are rate-limited. Status responses include configuration readiness, a safe diagnostic, and a suggested next step, but never credentials or provider response bodies. These routes retain administrator authentication, settings-PIN, CSRF, and trusted-origin protections; diagnostics do not require the email confirmation used for configuration changes.
+
+Checks verify service credentials where a safe provider-side check exists: Calendar uses a read-only event request, Firebase tests service-account authentication and read-only project access without sending a notification, SMTP uses `transporter.verify()` without sending an email, and MongoDB performs a ping. OAuth sign-in and reCAPTCHA can only be confirmed using a real user-submitted credential/token, so their dashboard status may remain **PENDING** until actual authentication. A syntactically valid client/site key alone is not proof of provider access. OpenStreetMap tiles do not require an API key and are not included.
+
 ## Install
 
 ```powershell

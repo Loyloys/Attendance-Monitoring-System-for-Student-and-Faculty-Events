@@ -28,6 +28,7 @@ before(async () => {
     isProduction: false,
   });
   __setEmailTransportFactory(() => ({
+    verify: async () => true,
     sendMail: async (message) => { messages.push(message); return { accepted: [message.to], messageId: 'test-message' }; },
   }));
 });

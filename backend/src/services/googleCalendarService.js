@@ -5,22 +5,42 @@ import { Event, User } from '../models/index.js';
 import { AppError } from '../utils/errors.js';
 import { decryptSecret, encryptSecret, isSecretStorageConfigured } from '../utils/secretBox.js';
 import { googleCalendarSettingStatus, googleClientIdStatus } from './systemSettingsService.js';
+import { recordIntegrationValidation } from './integrationValidationService.js';
 
 const CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
 const CALENDAR_API_BASE = 'https://www.googleapis.com/calendar/v3/calendars';
 const TIME_ZONE = 'Asia/Manila';
+const CALENDAR_CALLBACK_PATH = '/api/auth/google/calendar/callback/';
 
 function configurationError() {
   return new AppError(503, 'Google Calendar is not configured on this server yet.');
 }
 
+function validCalendarRedirectUri() {
+  try {
+    const redirect = new URL(env.googleCalendarRedirectUri);
+    return ['http:', 'https:'].includes(redirect.protocol)
+      && (!env.isProduction || redirect.protocol === 'https:')
+      && redirect.pathname === CALENDAR_CALLBACK_PATH
+      && !redirect.username
+      && !redirect.password
+      && !redirect.search
+      && !redirect.hash;
+  } catch {
+    return false;
+  }
+}
+
 async function assertConfigured() {
   const clientIdStatus = await googleClientIdStatus();
   const clientId = clientIdStatus.available ? clientIdStatus.clientId : env.googleClientId;
-  if (!clientId || !env.googleClientSecret || !env.googleCalendarRedirectUri || !isSecretStorageConfigured()) {
-    throw configurationError();
-  }
-  if (env.isProduction && !env.googleCalendarRedirectUri.startsWith('https://')) {
+  if (
+    !clientId
+    || !/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)
+    || !env.googleClientSecret
+    || !isSecretStorageConfigured()
+    || !validCalendarRedirectUri()
+  ) {
     throw configurationError();
   }
   return clientId;
@@ -43,12 +63,11 @@ export async function calendarConnectionStatus(user) {
   const clientId = clientIdStatus.available ? clientIdStatus.clientId : env.googleClientId;
   const missing = [];
   if (!clientId) missing.push('GOOGLE_CLIENT_ID');
+  else if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) missing.push('GOOGLE_CLIENT_ID is invalid');
   if (!env.googleClientSecret) missing.push('GOOGLE_CLIENT_SECRET');
   if (!env.googleCalendarRedirectUri) missing.push('GOOGLE_CALENDAR_REDIRECT_URI');
+  else if (!validCalendarRedirectUri()) missing.push('GOOGLE_CALENDAR_REDIRECT_URI must be the exact application callback URL (HTTPS in production)');
   if (!isSecretStorageConfigured()) missing.push('EVENT_QR_ENCRYPTION_KEY');
-  if (env.isProduction && env.googleCalendarRedirectUri && !env.googleCalendarRedirectUri.startsWith('https://')) {
-    missing.push('GOOGLE_CALENDAR_REDIRECT_URI must use HTTPS in production');
-  }
   if (missing.length) return { configured: false, connected: false, enabled: setting.enabled, settingAvailable: setting.available, missing };
   return {
     configured: true,
@@ -110,9 +129,23 @@ async function calendarRequest(method, url, token, body) {
     method,
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(8_000),
   });
   if (!response.ok) throw new Error(`Google Calendar returned HTTP ${response.status}.`);
   return response.json();
+}
+
+async function assertCalendarAccess(token) {
+  const url = new URL(`${CALENDAR_API_BASE}/${encodeURIComponent(env.googleCalendarId)}/events`);
+  url.searchParams.set('maxResults', '1');
+  url.searchParams.set('timeMin', new Date().toISOString());
+  const response = await fetch(url, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (response.status === 401) throw new AppError(503, 'Google Calendar authorization expired. Reconnect Calendar in Administrator Settings.');
+  if (response.status === 403) throw new AppError(503, 'The connected Google account does not have permission to access this Calendar.');
+  if (!response.ok) throw new AppError(503, 'Google Calendar could not verify access before synchronization.');
 }
 
 export async function syncEventToCalendar(event, organizer, request) {
@@ -135,6 +168,7 @@ export async function syncEventToCalendar(event, organizer, request) {
         authorizationUrl,
       };
     }
+    await assertCalendarAccess(token);
     const body = payloadFor(event);
     const calendarApi = `${CALENDAR_API_BASE}/${encodeURIComponent(env.googleCalendarId)}/events`;
     const calendarEvent = event.googleCalendarEventId
@@ -147,6 +181,13 @@ export async function syncEventToCalendar(event, organizer, request) {
     );
     event.googleCalendarEventId = calendarEvent.id;
     event.googleCalendarHtmlLink = calendarEvent.htmlLink || null;
+    recordIntegrationValidation('google_calendar', {
+      status: 'VALID',
+      configured: true,
+      message: 'Google Calendar authorization and event synchronization were verified.',
+      troubleshooting: 'No action required.',
+      userId: user._id,
+    });
     return { ok: true };
   } catch (error) {
     if (error instanceof AppError && error.status === 503) {

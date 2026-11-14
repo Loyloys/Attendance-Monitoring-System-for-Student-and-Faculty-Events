@@ -32,8 +32,22 @@ function transportOptions() {
     host: emailConfig.smtpHost,
     port: emailConfig.smtpPort,
     secure: emailConfig.smtpSecure,
+    connectionTimeout: 8_000,
+    greetingTimeout: 8_000,
+    socketTimeout: 8_000,
     ...(emailConfig.smtpUser ? { auth: { user: emailConfig.smtpUser, pass: emailConfig.smtpPass } } : {}),
   };
+}
+
+export async function verifyEmailConnection() {
+  const transport = transportFactory();
+  if (typeof transport.verify !== 'function') {
+    const error = new Error('SMTP transport does not support connection verification.');
+    error.code = 'SMTP_VERIFY_UNAVAILABLE';
+    throw error;
+  }
+  await transport.verify();
+  return true;
 }
 
 export function __setEmailTransportFactory(factory) {
@@ -61,7 +75,12 @@ export async function sendActionEmail({ to, subject, text }) {
     throw new AppError(503, `Email delivery is unavailable. Configure: ${status.missing.join(', ')}.`);
   }
   try {
-    const delivery = await transportFactory().sendMail({ from: env.smtpFrom, to, subject, text });
+    const transport = transportFactory();
+    if (typeof transport.verify !== 'function') {
+      throw Object.assign(new Error('SMTP transport does not support connection verification.'), { code: 'SMTP_VERIFY_UNAVAILABLE' });
+    }
+    await transport.verify();
+    const delivery = await transport.sendMail({ from: emailConfig.smtpFrom, to, subject, text });
     const acceptedRecipients = Array.isArray(delivery?.accepted) ? delivery.accepted : [];
     if (!acceptedRecipients.some((recipient) => String(recipient).toLowerCase() === String(to).toLowerCase())) {
       throw new Error('The SMTP provider did not accept the recipient.');

@@ -26,6 +26,36 @@ export type AdminAuditEntry = {
   at: string;
 };
 
+export type IntegrationProvider =
+  | 'google_oauth'
+  | 'google_calendar'
+  | 'firebase_messaging'
+  | 'recaptcha'
+  | 'smtp'
+  | 'mongodb';
+
+export type IntegrationValidationStatus =
+  | 'NOT_CONFIGURED'
+  | 'PENDING'
+  | 'VALID'
+  | 'INVALID'
+  | 'EXPIRED'
+  | 'CONNECTION_ERROR'
+  | 'PERMISSION_DENIED'
+  | 'UNKNOWN_ERROR';
+
+export interface IntegrationStatus {
+  provider: IntegrationProvider;
+  status: IntegrationValidationStatus;
+  configured: boolean;
+  message: string;
+  lastChecked: string;
+  nextCheck: string;
+  troubleshooting: string;
+}
+
+export type IntegrationValidationResult = IntegrationStatus;
+
 /**
  * GST006: how usable the current code actually is right now.
  *
@@ -532,6 +562,21 @@ export const eventApi = {
     return requestJson<{ verified: boolean; detail?: string }>('/admin/settings/access/verify-code/', {
       method: 'POST',
       body: JSON.stringify({ purpose, emailCode }),
+    });
+  },
+  integrationStatuses() {
+    return requestJson<IntegrationStatus[]>('/admin/settings/integrations/');
+  },
+  validateIntegration(provider: IntegrationProvider) {
+    return requestJson<IntegrationValidationResult>(`/admin/settings/integrations/${encodeURIComponent(provider)}/validate/`, {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+  validateAllIntegrations() {
+    return requestJson<IntegrationValidationResult[]>('/admin/settings/integrations/validate-all/', {
+      method: 'POST',
+      body: '{}',
     });
   },
   googleOAuthSettings() {

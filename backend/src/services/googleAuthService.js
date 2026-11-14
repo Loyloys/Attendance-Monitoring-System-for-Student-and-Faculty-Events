@@ -13,6 +13,7 @@ import {
 import { stableCaseInsensitive } from '../utils/identifiers.js';
 import { regenerateSession } from '../utils/session.js';
 import { googleClientIdStatus, googleOAuthStatus } from './systemSettingsService.js';
+import { recordIntegrationValidation } from './integrationValidationService.js';
 import { isApproved } from '../middleware/authentication.js';
 
 // Google-only accounts may never be given a fabricated password.
@@ -164,6 +165,9 @@ export async function verifyGoogleCredential(credential, { nonce } = {}) {
   }
   const clientId = clientIdSetting.clientId;
   if (!clientId) throw googleNotConfigured();
+  if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
+    throw new AppError(503, 'Google sign-in is not available because its Client ID configuration is invalid.');
+  }
   if (typeof credential !== 'string' || !credential.trim()) {
     throw new ValidationError({ credential: 'A Google credential is required.' });
   }
@@ -217,6 +221,12 @@ export async function verifyGoogleCredential(credential, { nonce } = {}) {
   // Normalized exactly as the stored identity is, so the private test list is
   // compared against the same value that is written to the account.
   const email = payload.email.trim().toLowerCase();
+  recordIntegrationValidation('google_oauth', {
+    status: 'VALID',
+    configured: true,
+    message: 'A real Google ID token passed signature, audience, issuer, expiration, and nonce verification.',
+    troubleshooting: 'No action required.',
+  });
   assertApprovedGoogleAccount(hostedDomain, email, clientId);
 
   return {

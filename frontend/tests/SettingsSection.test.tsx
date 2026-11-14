@@ -25,6 +25,9 @@ vi.mock('../src/data/eventApi', () => ({
     verifyAdminSettingsPin: vi.fn(),
     sendAdminSettingsEmailCode: vi.fn(),
     verifyAdminSettingsEmailCode: vi.fn(),
+    integrationStatuses: vi.fn(),
+    validateIntegration: vi.fn(),
+    validateAllIntegrations: vi.fn(),
   },
 }));
 
@@ -47,6 +50,9 @@ const mockResetFirebaseWebConfig = eventApi.resetFirebaseWebConfig as ReturnType
 const mockVerifyAdminSettingsPin = eventApi.verifyAdminSettingsPin as ReturnType<typeof vi.fn>;
 const mockSendAdminSettingsEmailCode = eventApi.sendAdminSettingsEmailCode as ReturnType<typeof vi.fn>;
 const mockVerifyAdminSettingsEmailCode = eventApi.verifyAdminSettingsEmailCode as ReturnType<typeof vi.fn>;
+const mockIntegrationStatuses = eventApi.integrationStatuses as ReturnType<typeof vi.fn>;
+const mockValidateIntegration = eventApi.validateIntegration as ReturnType<typeof vi.fn>;
+const mockValidateAllIntegrations = eventApi.validateAllIntegrations as ReturnType<typeof vi.fn>;
 
 const firebaseWebConfig = {
   apiKey: 'AIzaSyTestFirebaseWebApiKey000000000',
@@ -63,6 +69,32 @@ beforeEach(() => {
   mockVerifyAdminSettingsPin.mockResolvedValue({ verified: true });
   mockSendAdminSettingsEmailCode.mockResolvedValue({ sent: true });
   mockVerifyAdminSettingsEmailCode.mockResolvedValue({ verified: true });
+  mockIntegrationStatuses.mockResolvedValue([]);
+  mockValidateIntegration.mockImplementation(async (provider: string) => ({
+    provider,
+    status: 'VALID',
+    configured: true,
+    message: 'Provider check passed.',
+    lastChecked: new Date().toISOString(),
+    nextCheck: new Date(Date.now() + 60_000).toISOString(),
+    troubleshooting: 'No action required.',
+  }));
+  mockValidateAllIntegrations.mockResolvedValue([
+    'google_oauth',
+    'google_calendar',
+    'firebase_messaging',
+    'recaptcha',
+    'smtp',
+    'mongodb',
+  ].map(provider => ({
+    provider,
+    status: 'VALID',
+    configured: true,
+    message: 'Provider check passed.',
+    lastChecked: new Date().toISOString(),
+    nextCheck: new Date(Date.now() + 60_000).toISOString(),
+    troubleshooting: 'No action required.',
+  })));
   // Default: settings available and disabled
   mockGoogleOAuthSettings.mockResolvedValue({ enabled: false, available: true, clientId: '1234567890-test.apps.googleusercontent.com' });
   mockGoogleConfig.mockResolvedValue({ configurationAvailable: true, enabled: true, clientId: 'test-client-id', mode: 'institutional', settingAvailable: true, settingEnabled: true, clientIdPresent: true, policy: 'open' });
@@ -189,6 +221,38 @@ describe('SettingsSection', () => {
     // Map Picker checkbox should be checked when enabled
     const mapPickerCheckbox = screen.getByLabelText('Enable venue map picker');
     expect(mapPickerCheckbox).toBeChecked();
+  });
+
+  it('opens API Health in an accessible modal and closes with Escape, restoring focus', async () => {
+    await renderSettings();
+    const trigger = screen.getByRole('button', { name: /API Health/ });
+    fireEvent.click(trigger);
+
+    const dialog = screen.getByRole('dialog', { name: 'API Health' });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(screen.getByText('Google reCAPTCHA')).toBeInTheDocument();
+    expect(document.body.style.overflow).toBe('hidden');
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+    expect(screen.queryByRole('dialog', { name: 'API Health' })).not.toBeInTheDocument();
+    expect(document.body.style.overflow).not.toBe('hidden');
+    expect(trigger).toHaveFocus();
+  });
+
+  it('reuses the existing validation API methods from inside the modal', async () => {
+    await renderSettings();
+    fireEvent.click(screen.getByRole('button', { name: /API Health/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Validate All' }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockValidateAllIntegrations).toHaveBeenCalledOnce();
+    expect(screen.getByRole('status')).toHaveTextContent('6 passed');
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Validate' })[0]);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockValidateIntegration).toHaveBeenCalledWith('google_oauth');
+    expect(screen.getAllByText('Provider check passed.').length).toBeGreaterThan(0);
   });
 
   it('persists the Admin Calendar enabled state without disconnecting it', async () => {

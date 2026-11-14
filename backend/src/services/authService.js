@@ -7,6 +7,7 @@ import { serializeAuthUser } from './userSerializer.js';
 import { isApproved } from '../middleware/authentication.js';
 import { recaptchaStatus } from './systemSettingsService.js';
 import { recordAudit } from './auditService.js';
+import { recordIntegrationValidation } from './integrationValidationService.js';
 
 export async function authenticate(request, body) {
   const identifier = typeof body.identifier === 'string' ? body.identifier.trim() : body.identifier;
@@ -154,17 +155,58 @@ export async function updateProfile(user, data) {
 }
 
 async function verifyRecaptchaToken(token) {
-  const secretKey = process.env.RECAPTCHA_SECRET_KEY;
-  if (!secretKey) throw new ValidationError({ detail: 'reCAPTCHA is not configured on the server.' });
-
-  const response = await fetch('https://www.google.com/recaptcha/api/siteverify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: `secret=${encodeURIComponent(secretKey)}&response=${encodeURIComponent(token)}`,
-  });
-
-  const result = await response.json();
-  if (!result.success) {
-    throw new ValidationError({ detail: 'reCAPTCHA verification failed. Please try again.' });
+  const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
+  if (!secretKey) throw new AppError(503, 'reCAPTCHA is not configured on the server.');
+  try {
+    const response = await fetch('https://www.google.com/recaptcha/api/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `secret=${encodeURIComponent(secretKey)}&response=${encodeURIComponent(token)}`,
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) {
+      recordIntegrationValidation('recaptcha', {
+        status: 'CONNECTION_ERROR',
+        configured: true,
+        message: 'Google reCAPTCHA could not be reached to verify the login token.',
+        troubleshooting: 'Check outbound network access, DNS, firewall rules, and Google service availability.',
+      });
+      throw new AppError(503, 'Google reCAPTCHA could not be reached. Please try again.');
+    }
+    const result = await response.json();
+    if (!result.success) {
+      const errorCodes = Array.isArray(result['error-codes']) ? result['error-codes'] : [];
+      if (errorCodes.includes('invalid-input-secret') || errorCodes.includes('bad-request')) {
+        recordIntegrationValidation('recaptcha', {
+          status: 'INVALID',
+          configured: true,
+          message: 'Google rejected the configured reCAPTCHA secret key.',
+          troubleshooting: 'Check RECAPTCHA_SECRET_KEY and confirm it belongs to the configured site key.',
+        });
+      } else if (errorCodes.includes('missing-input-secret')) {
+        recordIntegrationValidation('recaptcha', {
+          status: 'NOT_CONFIGURED',
+          configured: false,
+          message: 'The backend reCAPTCHA secret key is missing.',
+          troubleshooting: 'Set RECAPTCHA_SECRET_KEY on the backend.',
+        });
+      }
+      throw new ValidationError({ detail: 'reCAPTCHA verification failed. Please try again.' });
+    }
+    recordIntegrationValidation('recaptcha', {
+      status: 'VALID',
+      configured: true,
+      message: 'Google verified a real user-submitted reCAPTCHA token.',
+      troubleshooting: 'No action required.',
+    });
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    recordIntegrationValidation('recaptcha', {
+      status: 'CONNECTION_ERROR',
+      configured: true,
+      message: 'Google reCAPTCHA could not be reached to verify the login token.',
+      troubleshooting: 'Check outbound network access, DNS, firewall rules, and Google service availability.',
+    });
+    throw new AppError(503, 'Google reCAPTCHA could not be reached. Please try again.');
   }
 }

@@ -46,3 +46,11 @@ export const adminSettingsPinLimiter = rateLimit({
   legacyHeaders: false,
   message: { detail: 'Too many admin settings PIN attempts. Try again later.' },
 });
+
+export const integrationValidationLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: Number(process.env.INTEGRATION_VALIDATION_RATE_LIMIT) || (env.isProduction ? 6 : 20),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { detail: 'Too many integration validation requests. Try again shortly.' },
+});
