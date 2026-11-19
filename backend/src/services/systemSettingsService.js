@@ -4,12 +4,15 @@ import { AppError } from '../utils/errors.js';
 import { encryptSecret, isSecretStorageConfigured } from '../utils/secretBox.js';
 
 export const GOOGLE_OAUTH_SETTING = 'google_oauth_enabled';
-export const GOOGLE_CLIENT_ID_SETTING = 'google_client_id';
+export const GOOGLE_SIGN_IN_CLIENT_ID_SETTING = 'google_signin_client_id';
+export const GOOGLE_DRIVE_CLIENT_ID_SETTING = 'google_drive_client_id';
+export const GOOGLE_CALENDAR_CLIENT_ID_SETTING = 'google_calendar_client_id';
 export const RECAPTCHA_SETTING = 'recaptcha_enabled';
 export const RECAPTCHA_SITE_KEY_SETTING = 'recaptcha_site_key';
 export const MAP_PICKER_SETTING = 'map_picker_enabled';
 export const MAP_TILE_PROVIDER_KEY_SETTING = 'map_tile_provider_api_key';
 export const GOOGLE_CALENDAR_SETTING = 'google_calendar_enabled';
+export const GOOGLE_DRIVE_SETTING = 'google_drive_enabled';
 export const PUSH_NOTIFICATIONS_SETTING = 'push_notifications_enabled';
 export const FIREBASE_WEB_CONFIG_SETTING = 'firebase_web_config';
 
@@ -23,6 +26,20 @@ const FIREBASE_WEB_CONFIG_FIELDS = Object.freeze([
   'vapidKey',
 ]);
 
+const GOOGLE_CLIENT_ID_SETTINGS = Object.freeze({
+  signin: Object.freeze({ settingId: GOOGLE_SIGN_IN_CLIENT_ID_SETTING, environmentClientId: () => env.googleSignInClientId }),
+  drive: Object.freeze({ settingId: GOOGLE_DRIVE_CLIENT_ID_SETTING, environmentClientId: () => env.googleDriveClientId }),
+  calendar: Object.freeze({ settingId: GOOGLE_CALENDAR_CLIENT_ID_SETTING, environmentClientId: () => env.googleCalendarClientId }),
+});
+
+function googleClientIdSetting(provider) {
+  if (!Object.hasOwn(GOOGLE_CLIENT_ID_SETTINGS, provider)) {
+    throw new AppError(400, 'A valid Google integration is required.');
+  }
+  const config = GOOGLE_CLIENT_ID_SETTINGS[provider];
+  return config;
+}
+
 export async function googleOAuthStatus() {
   try {
     const setting = await SystemSetting.findById(GOOGLE_OAUTH_SETTING).lean();
@@ -33,47 +50,61 @@ export async function googleOAuthStatus() {
   }
 }
 
-export async function googleClientIdStatus() {
+export async function googleSignInClientIdStatus() {
+  return googleClientIdStatus('signin');
+}
+
+export async function googleClientIdStatus(provider) {
+  const config = googleClientIdSetting(provider);
   try {
-    const setting = await SystemSetting.findById(GOOGLE_CLIENT_ID_SETTING).lean();
-    const clientId = typeof setting?.value === 'string' && setting.value.trim()
-      ? setting.value.trim()
-      : env.googleClientId;
-    return { clientId, available: true };
+    const setting = await SystemSetting.findById(config.settingId).lean();
+    const overridden = setting != null;
+    return {
+      provider,
+      clientId: overridden
+        ? (typeof setting.value === 'string' ? setting.value.trim() : '')
+        : config.environmentClientId(),
+      available: true,
+      source: overridden ? 'admin' : 'environment',
+      overridden,
+    };
   } catch (error) {
-    console.error('Could not read the persisted Google client ID:', error?.name || 'unknown error');
-    return { clientId: '', available: false };
+    console.error(`Could not read the persisted Google ${provider} Client ID setting:`, error?.name || 'unknown error');
+    return { provider, clientId: '', available: false, source: null, overridden: false };
   }
 }
 
-function validateGoogleClientId(clientId) {
-  if (typeof clientId !== 'string') {
-    throw new AppError(400, 'A Google client ID string is required.');
+export async function setGoogleClientId(provider, clientId, actor) {
+  const config = googleClientIdSetting(provider);
+  if (
+    typeof clientId !== 'string'
+    || clientId.trim().length > 512
+    || !/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId.trim())
+  ) {
+    throw new AppError(400, 'A valid Google OAuth web Client ID is required.');
   }
-  const value = clientId.trim();
-  if (value && !/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(value)) {
-    throw new AppError(400, 'Enter a valid Google OAuth web client ID.');
-  }
-  return value;
-}
-
-export async function setGoogleClientId(clientId, actor) {
-  const value = validateGoogleClientId(clientId);
   try {
-    if (value) {
-      await SystemSetting.findByIdAndUpdate(
-        GOOGLE_CLIENT_ID_SETTING,
-        { $set: { value, updatedAt: new Date(), updatedBy: actor?._id || null } },
-        { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
-      );
-    } else {
-      await SystemSetting.deleteOne({ _id: GOOGLE_CLIENT_ID_SETTING });
-    }
-    return googleClientIdStatus();
+    await SystemSetting.findByIdAndUpdate(
+      config.settingId,
+      { $set: { value: clientId.trim(), updatedAt: new Date(), updatedBy: actor?._id || null } },
+      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
+    );
+    return googleClientIdStatus(provider);
   } catch (error) {
     if (error instanceof AppError) throw error;
-    console.error('Could not persist the Google client ID:', error?.name || 'unknown error');
-    throw new AppError(503, 'The Google client ID could not be saved.');
+    console.error(`Could not persist the Google ${provider} Client ID setting:`, error?.name || 'unknown error');
+    throw new AppError(503, 'The Google Client ID could not be saved. No setting change was made.');
+  }
+}
+
+export async function resetGoogleClientId(provider) {
+  const config = googleClientIdSetting(provider);
+  try {
+    await SystemSetting.deleteOne({ _id: config.settingId });
+    return googleClientIdStatus(provider);
+  } catch (error) {
+    console.error(`Could not reset the Google ${provider} Client ID setting:`, error?.name || 'unknown error');
+    throw new AppError(503, 'The Google Client ID could not be reset. No setting change was made.');
   }
 }
 
@@ -230,6 +261,32 @@ export async function setGoogleCalendarSettingStatus(enabled, actor) {
     if (error instanceof AppError) throw error;
     console.error('Could not persist the Google Calendar setting:', error?.name || 'unknown error');
     throw new AppError(503, 'The Google Calendar setting could not be saved. No setting change was made.');
+  }
+}
+
+export async function googleDriveSettingStatus() {
+  try {
+    const setting = await SystemSetting.findById(GOOGLE_DRIVE_SETTING).lean();
+    return { enabled: setting?.value === true, available: true };
+  } catch (error) {
+    console.error('Could not read the persisted Google Drive setting:', error?.name || 'unknown error');
+    return { enabled: false, available: false };
+  }
+}
+
+export async function setGoogleDriveSettingStatus(enabled, actor) {
+  if (typeof enabled !== 'boolean') throw new AppError(400, 'enabled must be true or false.');
+  try {
+    await SystemSetting.findByIdAndUpdate(
+      GOOGLE_DRIVE_SETTING,
+      { $set: { value: enabled, updatedAt: new Date(), updatedBy: actor?._id || null } },
+      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
+    );
+    return googleDriveSettingStatus();
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    console.error('Could not persist the Google Drive setting:', error?.name || 'unknown error');
+    throw new AppError(503, 'The Google Drive setting could not be saved.');
   }
 }
 

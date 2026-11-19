@@ -1,11 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { Event } from '../src/models/index.js';
-import { createEvent } from '../src/services/eventService.js';
-import { syncEventToCalendar } from '../src/services/googleCalendarService.js';
-import { User } from '../src/models/index.js';
-import * as systemSettingsService from '../src/services/systemSettingsService.js';
+
+process.env.GOOGLE_CALENDAR_ID = 'institution-events@group.calendar.google.com';
+process.env.EVENT_QR_ENCRYPTION_KEY = 'test-only-event-qr-encryption-key-0123456789abcdef';
+const { Event, SystemSetting, User } = await import('../src/models/index.js');
+const { createEvent } = await import('../src/services/eventService.js');
+const { encryptSecret } = await import('../src/utils/secretBox.js');
+const {
+  __resetGoogleCalendarDependenciesForTest,
+  __setGoogleCalendarDependenciesForTest,
+  syncEventToCalendar,
+} = await import('../src/services/googleCalendarService.js');
 
 test('createEvent: one Admin create action results in one app event with specified ID', async () => {
   const eventId = randomUUID();
@@ -189,13 +195,13 @@ test('Google Calendar sync: initial create calls POST; retry calls PATCH and pre
   User.findById = () => ({
     select: () => ({
       _id: adminUser._id,
-      googleCalendarRefreshTokenEncrypted: 'enc_token',
+      googleCalendarRefreshTokenEncrypted: encryptSecret('test-refresh-token'),
     }),
   });
 
   // Mock settings: enabled
-  const originalSettingFindById = systemSettingsService.SystemSetting.findById;
-  systemSettingsService.SystemSetting.findById = () => ({
+  const originalSettingFindById = SystemSetting.findById;
+  SystemSetting.findById = () => ({
     lean: async () => ({ value: true }),
   });
 
@@ -207,12 +213,20 @@ test('Google Calendar sync: initial create calls POST; retry calls PATCH and pre
     }
     return { modifiedCount: 1 };
   };
+  __setGoogleCalendarDependenciesForTest({
+    createOAuthClient: async () => ({
+      setCredentials() {},
+      getAccessToken: async () => ({ token: 'mock_token' }),
+    }),
+  });
 
   const calendarCalls = { post: 0, patch: 0 };
+  const calendarTargets = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options = {}) => {
     const method = (options.method || 'GET').toUpperCase();
     if (String(url).includes('/calendar/v3/calendars/')) {
+      calendarTargets.push(String(url));
       if (method === 'POST') {
         calendarCalls.post += 1;
         return {
@@ -244,6 +258,7 @@ test('Google Calendar sync: initial create calls POST; retry calls PATCH and pre
     const firstSync = await syncEventToCalendar(event, adminUser, { session: {} });
     assert.equal(firstSync.ok, true);
     assert.equal(calendarCalls.post, 1, 'First create sync must call POST');
+    assert.match(calendarTargets[0], /\/calendars\/institution-events%40group\.calendar\.google\.com\/events/);
     assert.equal(calendarCalls.patch, 0, 'First create sync must not call PATCH');
     assert.equal(event.googleCalendarEventId, 'gcal_unique_id_12345');
 
@@ -255,8 +270,9 @@ test('Google Calendar sync: initial create calls POST; retry calls PATCH and pre
     assert.equal(event.googleCalendarEventId, 'gcal_unique_id_12345');
   } finally {
     User.findById = originalFindById;
-    systemSettingsService.SystemSetting.findById = originalSettingFindById;
+    SystemSetting.findById = originalSettingFindById;
     Event.updateOne = originalUpdateOne;
+    __resetGoogleCalendarDependenciesForTest();
     globalThis.fetch = originalFetch;
   }
 });

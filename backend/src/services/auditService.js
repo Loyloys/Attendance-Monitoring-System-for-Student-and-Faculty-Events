@@ -23,6 +23,23 @@ const ACTIONS = new Set([
   'event_cancelled',
   'event_archived',
   'event_restored',
+  'announcement_created',
+  'settings_updated',
+  'evaluation_form_created',
+  'evaluation_form_updated',
+  'evaluation_form_deleted',
+  'attendance_record_deleted',
+  'event_certificates_issued',
+  'event_qr_rotated',
+  'event_feedback_submitted',
+  'attendance_checked_out',
+  'user_signed_out',
+  'google_account_linked',
+  'legacy_data_imported',
+  'report_exported',
+  'venue_created',
+  'venue_updated',
+  'venue_deleted',
 ]);
 
 /**

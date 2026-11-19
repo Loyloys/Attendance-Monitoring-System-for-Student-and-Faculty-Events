@@ -174,7 +174,7 @@ export async function setLocation(
  * geolocation override supplied at `newContext` time is served on the first
  * document, and a later `setGeolocation` issued after the page has navigated
  * is served immediately by that same page. Scanning specs navigate at least
- * twice (the sign-in redirect, then `/portal?view=attendance`), so the
+ * twice (the sign-in redirect, then `/portal?view=dashboard`), so the
  * override has to be re-asserted once the final document is in place.
  *
  * It is deliberately additive. It does not grant, clear or alter any
@@ -418,11 +418,10 @@ export async function newAttendeeContext(
 }
 
 /**
- * Opens the scanner on the attendance view for a signed-in attendee.
+ * Opens the scanner from the dashboard for a signed-in attendee.
  *
- * Accepts either entry point, because which one is rendered depends on state:
- * with no active tracking session the view offers "Open event scanner"; after a
- * successful check-in that started tracking, it offers "Scan another event".
+ * The dashboard keeps its scan button available whether or not a tracking
+ * session is active.
  *
  * Any session a PREVIOUS run left behind is checked out first, so the page this
  * returns is genuinely a clean one. See `clearActiveSession` for why a restored
@@ -430,8 +429,8 @@ export async function newAttendeeContext(
  */
 export async function openScanner(page: Page) {
   await clearActiveSession(page);
-  await page.goto('/portal?view=attendance');
-  await page.getByRole('button', { name: /open event scanner|scan another event/i }).click();
+  await page.goto('/portal?view=dashboard');
+  await page.getByRole('button', { name: /scan event attendance/i }).click();
   await expect(page.getByLabel('Manual fallback')).toBeVisible();
   // Re-assert the position on the FINAL document, then let the scanner finish
   // its own location gate. Without this the submit races a fix that was never
@@ -453,8 +452,8 @@ export async function openScanner(page: Page) {
  * behind it.
  */
 export async function openScannerKeepingSession(page: Page) {
-  await page.goto('/portal?view=attendance');
-  await page.getByRole('button', { name: /open event scanner|scan another event/i }).click();
+  await page.goto('/portal?view=dashboard');
+  await page.getByRole('button', { name: /scan event attendance/i }).click();
   await expect(page.getByLabel('Manual fallback')).toBeVisible();
   await reapplyLocation(page.context());
   await allowScannerLocation(page);

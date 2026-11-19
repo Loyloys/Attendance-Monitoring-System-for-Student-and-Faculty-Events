@@ -17,6 +17,8 @@ export type EventOrigin = 'Admin' | 'Student organization' | 'Faculty';
 
 export interface AdminUserAccount {
   id: string;
+  revision: number;
+  profileRevision: number;
   username: string;
   name: string;
   email: string;
@@ -109,6 +111,7 @@ export interface AdminEventRegistrant {
 
 export interface AdminEvent {
   id: string;
+  revision: number;
   name: string;
   description: string;
   date: string;
@@ -174,6 +177,7 @@ export interface AdminEvent {
 
 export interface AdminAttendanceRecord {
   id: string;
+  revision: number;
   eventId: string;
   personId: string;
   name: string;
@@ -221,6 +225,7 @@ export interface EvaluationQuestion {
 
 export interface EvaluationForm {
   id: string;
+  revision: number;
   title: string;
   eventId: string;
   questions: EvaluationQuestion[];
@@ -367,13 +372,24 @@ export const getAttendanceCountsWithExpected = (eventId: string, target: AdminSt
 
 export const getAttendancePercentage = (personId: string, role: 'Student' | 'Faculty', target: AdminState = state) => {
   const person = target.users.find(user => user.id === personId || user.legacyId === personId);
-  // `Pending` is no longer excluded because it can no longer occur: the stored
-  // statuses are only published/cancelled and the rest are derived. Cancelled
-  // events are still excluded, since a cancelled event is not attendance-bearing.
+  // Cancelled events are excluded because they are not attendance-bearing.
   const requiredEvents = target.events.filter(event => event.requiredForAttendance && event.status !== 'Cancelled' && (event.audience === 'All' || event.audience === role || Boolean(person && event.audience.toLowerCase() === person.department.toLowerCase())) && (!person || event.audience.toLowerCase() === person.department.toLowerCase() || eventCoversDepartment(event.department, person.department)));
-  if (!requiredEvents.length) return 0;
-  const attended = requiredEvents.filter(event => target.attendance.some(record => record.eventId === event.id && record.personId === personId && (record.status === 'Present' || record.status === 'Late'))).length;
-  return Math.round((attended / requiredEvents.length) * 100);
+  const attendanceByEvent = new Map(
+    target.attendance
+      .filter(record => record.personId === personId)
+      .map(record => [record.eventId, record]),
+  );
+  // A duration-required scan remains Pending until the server confirms the
+  // required in-zone time. Do not count it as attended or as a completed event
+  // in the percentage while that verdict is still unresolved.
+  const completedEvents = requiredEvents.filter(event => attendanceByEvent.get(event.id)?.qualification !== 'Pending');
+  if (!completedEvents.length) return 0;
+  const attended = completedEvents.filter(event => {
+    const record = attendanceByEvent.get(event.id);
+    const verdict = record?.qualification ?? record?.status;
+    return verdict === 'Present' || verdict === 'Late';
+  }).length;
+  return Math.round((attended / completedEvents.length) * 100);
 };
 
 export const isAfterCutoff = (event: Pick<AdminEvent, 'cutoff'>, scannedAt: string) => {
@@ -397,7 +413,7 @@ export const reportRows = (filters: { eventId?: string; department?: string; sta
 
 
 // An administrator-created account is approved by the act of creating it.
-export async function addUser(input: Omit<AdminUserAccount, 'id' | 'createdAt' | 'status' | 'legacyRole' | 'approvalStatus' | 'signedUpViaGoogle'> & { id?: string }) {
+export async function addUser(input: Omit<AdminUserAccount, 'id' | 'createdAt' | 'status' | 'legacyRole' | 'approvalStatus' | 'signedUpViaGoogle' | 'revision' | 'profileRevision'> & { id?: string }) {
   if (!input.id) throw new Error('Account ID is required.');
   const created = await eventApi.createAdminUser({
     ...input,
@@ -431,22 +447,32 @@ export async function loadUserRegistrations(id: string) {
 }
 
 export async function updateUser(id: string, patch: Partial<Omit<AdminUserAccount, 'createdAt' | 'legacyRole' | 'status' | 'approvalStatus'>>) {
-  const updated = await eventApi.updateAdminUser(id, patch);
+  const current = state.users.find(user => user.id === id);
+  if (!current) throw new Error('Reload user management before editing this account.');
+  const updated = await eventApi.updateAdminUser(id, {
+    ...patch,
+    revision: current.revision,
+    profileRevision: current.profileRevision,
+  });
   await refreshAdminState();
   return updated;
 }
 
 export async function removeUser(id: string) {
-  await eventApi.archiveAdminUser(id);
+  const current = state.users.find(user => user.id === id);
+  if (!current) throw new Error('Reload user management before archiving this account.');
+  await eventApi.archiveAdminUser(id, current.revision);
   await refreshAdminState();
 }
 
 export async function restoreUser(id: string) {
-  await eventApi.restoreAdminUser(id);
+  const current = state.users.find(user => user.id === id);
+  if (!current) throw new Error('Reload user management before restoring this account.');
+  await eventApi.restoreAdminUser(id, current.revision);
   await refreshAdminState();
 }
 
-export async function addAttendance(input: Omit<AdminAttendanceRecord, 'id'>) {
+export async function addAttendance(input: Omit<AdminAttendanceRecord, 'id' | 'revision'>) {
   const created = await eventApi.createAdminAttendance({
     eventId: input.eventId,
     personId: input.personId,
@@ -458,24 +484,30 @@ export async function addAttendance(input: Omit<AdminAttendanceRecord, 'id'>) {
 }
 
 export async function correctAttendance(id: string, status: AttendanceStatus, note: string) {
-  const updated = await eventApi.updateAdminAttendance(id, { status, note });
+  const current = state.attendance.find(record => record.id === id);
+  if (!current) throw new Error('Reload attendance before correcting this record.');
+  const updated = await eventApi.updateAdminAttendance(id, { status, note, revision: current.revision });
   await refreshAdminState();
   return updated;
 }
 
 export async function removeAttendance(id: string) {
-  await eventApi.deleteAdminAttendance(id);
+  const current = state.attendance.find(record => record.id === id);
+  if (!current) throw new Error('Reload attendance before removing this record.');
+  await eventApi.deleteAdminAttendance(id, current.revision);
   await refreshAdminState();
 }
 
-export async function saveForm(input: Omit<EvaluationForm, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) {
+export async function saveForm(input: Omit<EvaluationForm, 'id' | 'createdAt' | 'updatedAt' | 'revision'> & { id?: string; revision?: number }) {
   const saved = await eventApi.saveAdminForm(input);
   await refreshAdminState();
   return saved;
 }
 
 export async function removeForm(id: string) {
-  await eventApi.deleteAdminForm(id);
+  const current = state.forms.find(form => form.id === id);
+  if (!current) throw new Error('Reload evaluation forms before deleting this form.');
+  await eventApi.deleteAdminForm(id, current.revision);
   await refreshAdminState();
 }
 

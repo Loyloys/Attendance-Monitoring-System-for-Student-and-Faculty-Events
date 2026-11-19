@@ -12,7 +12,7 @@ import {
 } from '../utils/errors.js';
 import { stableCaseInsensitive } from '../utils/identifiers.js';
 import { regenerateSession } from '../utils/session.js';
-import { googleClientIdStatus, googleOAuthStatus } from './systemSettingsService.js';
+import { googleSignInClientIdStatus, googleOAuthStatus } from './systemSettingsService.js';
 import { recordIntegrationValidation } from './integrationValidationService.js';
 import { isApproved } from '../middleware/authentication.js';
 
@@ -21,6 +21,7 @@ export const GOOGLE_SIGNED_IN = 'signed_in';
 export const GOOGLE_PROFILE_INCOMPLETE = 'profile_incomplete';
 // AD003.3: a verified identity whose signup request is awaiting admin approval.
 export const GOOGLE_SIGNUP_PENDING = 'signup_pending';
+const GOOGLE_REQUEST_TIMEOUT_MS = 8_000;
 
 function googleNotConfigured() {
   return new AppError(503, 'Google sign-in is not available on this server yet.');
@@ -35,7 +36,10 @@ async function assertGoogleOAuthEnabled() {
 
 async function verifyWithGoogleLibrary(idToken, clientId) {
   if (!clientId) throw googleNotConfigured();
-  const client = new OAuth2Client(clientId);
+  const client = new OAuth2Client({
+    clientId,
+    transporterOptions: { timeout: GOOGLE_REQUEST_TIMEOUT_MS },
+  });
   const ticket = await client.verifyIdToken({ idToken, audience: clientId });
   return ticket.getPayload();
 }
@@ -79,8 +83,10 @@ export const GOOGLE_MODE_DEVELOPMENT_TEST = 'development_test';
  * `institutional`     the verified `hd` claim must be on the approved list.
  * `development_test`   only the explicitly named local test accounts.
  */
-export function googleSignInMode(clientId = env.googleClientId) {
-  if (!clientId) return GOOGLE_MODE_UNAVAILABLE;
+export function googleSignInMode(clientId = env.googleSignInClientId) {
+  if (!clientId || !/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
+    return GOOGLE_MODE_UNAVAILABLE;
+  }
   if (env.googleAccessPolicy === 'open') return GOOGLE_MODE_OPEN;
   if (env.googleAccessPolicy === 'institutional') return GOOGLE_MODE_INSTITUTIONAL;
   if (env.googleAccessPolicy === 'development_test') {
@@ -91,7 +97,7 @@ export function googleSignInMode(clientId = env.googleClientId) {
   return GOOGLE_MODE_UNAVAILABLE;
 }
 
-export function googlePublicConfig(clientId = env.googleClientId) {
+export function googlePublicConfig(clientId = env.googleSignInClientId) {
   const mode = googleSignInMode(clientId);
   return {
     enabled: mode !== GOOGLE_MODE_UNAVAILABLE,
@@ -117,7 +123,7 @@ export function googlePublicConfig(clientId = env.googleClientId) {
 }
 
 export async function googleOAuthAvailability() {
-  const [clientIdSetting, setting] = await Promise.all([googleClientIdStatus(), googleOAuthStatus()]);
+  const [clientIdSetting, setting] = await Promise.all([googleSignInClientIdStatus(), googleOAuthStatus()]);
   const config = googlePublicConfig(clientIdSetting.clientId);
   const enabled = config.enabled && clientIdSetting.available && setting.available && setting.enabled;
   return {
@@ -159,7 +165,7 @@ function prefillFrom(identity, profile) {
  * token that is well formed but not meant for this application is still refused.
  */
 export async function verifyGoogleCredential(credential, { nonce } = {}) {
-  const clientIdSetting = await googleClientIdStatus();
+  const clientIdSetting = await googleSignInClientIdStatus();
   if (!clientIdSetting.available) {
     throw new AppError(503, 'Google sign-in configuration could not be loaded. Please try again.');
   }
@@ -221,7 +227,7 @@ export async function verifyGoogleCredential(credential, { nonce } = {}) {
   // Normalized exactly as the stored identity is, so the private test list is
   // compared against the same value that is written to the account.
   const email = payload.email.trim().toLowerCase();
-  recordIntegrationValidation('google_oauth', {
+  await recordIntegrationValidation('google_oauth', {
     status: 'VALID',
     configured: true,
     message: 'A real Google ID token passed signature, audience, issuer, expiration, and nonce verification.',
@@ -262,7 +268,7 @@ export async function verifyGoogleCredential(credential, { nonce } = {}) {
  *    their password. An empty domain list is never read as permission to accept
  *    every verified Google account.
  */
-function assertApprovedGoogleAccount(hostedDomain, email, clientId = env.googleClientId) {
+function assertApprovedGoogleAccount(hostedDomain, email, clientId = env.googleSignInClientId) {
   const mode = googleSignInMode(clientId);
 
   if (mode === GOOGLE_MODE_OPEN) {
@@ -486,6 +492,7 @@ export async function completeGoogleProfile(request, body) {
         // an administrator assigns them during approval. A repeat submission
         // never overwrites them with browser input because it never receives any.
         $setOnInsert: { createdAt: new Date(), accountId: '', department: '', phone: '' },
+        $inc: { revision: 1 },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true },
     );
@@ -521,7 +528,7 @@ export async function linkGoogleIdentity(request, body) {
 
   const updated = await User.findByIdAndUpdate(
     currentUser._id,
-    { $set: googleFields(identity), $addToSet: { authProviders: 'google' } },
+    { $set: googleFields(identity), $addToSet: { authProviders: 'google' }, $inc: { revision: 1 } },
     { new: true },
   );
   const profile = await UserProfile.findOne({ userId: updated._id }).lean();

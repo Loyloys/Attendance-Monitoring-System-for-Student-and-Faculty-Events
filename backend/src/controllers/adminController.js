@@ -22,13 +22,15 @@ import {
 } from '../services/adminService.js';
 
 import { archiveLegacyBrowserState } from '../services/legacyBrowserImportService.js';
-import { googleOAuthStatus, googleClientIdStatus, setGoogleClientId, setGoogleOAuthStatus, recaptchaStatus, setRecaptchaStatus, recaptchaIsConfigured, mapPickerStatus, setMapPickerStatus, googleCalendarSettingStatus, setGoogleCalendarSettingStatus, pushNotificationsSettingStatus, setPushNotificationsSettingStatus, firebaseWebConfigStatus, setFirebaseWebConfig, resetFirebaseWebConfig } from '../services/systemSettingsService.js';
+import { googleOAuthStatus, googleSignInClientIdStatus, googleClientIdStatus, setGoogleClientId, resetGoogleClientId, setGoogleOAuthStatus, recaptchaStatus, setRecaptchaStatus, recaptchaIsConfigured, mapPickerStatus, setMapPickerStatus, googleCalendarSettingStatus, setGoogleCalendarSettingStatus, pushNotificationsSettingStatus, setPushNotificationsSettingStatus, firebaseWebConfigStatus, setFirebaseWebConfig, resetFirebaseWebConfig } from '../services/systemSettingsService.js';
+import { googleDriveConnectionStatus, resetGoogleDriveIntegration, saveAttendanceReportToDrive, setGoogleDriveEnabled } from '../services/googleDriveService.js';
 import { pushNotificationConfiguration } from '../services/pushNotificationService.js';
 import { createAnnouncement, listAnnouncements } from '../services/announcementService.js';
 import { resendPasswordSetup } from '../services/emailSignupService.js';
 import { User } from '../models/index.js';
-import { AppError, NotFoundError } from '../utils/errors.js';
+import { AppError, NotFoundError, ValidationError } from '../utils/errors.js';
 import { SignupRequest } from '../models/index.js';
+import { recordAudit } from '../services/auditService.js';
 import {
   sendAdminSettingsEmailCode,
   verifyAdminSettingsEmailCode,
@@ -37,16 +39,23 @@ import {
 import {
   getIntegrationStatus,
   getIntegrationStatuses,
+  invalidateIntegrationStatus,
   validateAllIntegrations,
   validateIntegration,
 } from '../services/integrationValidationService.js';
+
+async function recordSettingsChange(actor, detail) {
+  await recordAudit({ actor, action: 'settings_updated', detail });
+}
 
 export async function state(request, response) {
   response.json(await adminState());
 }
 
 export async function importLegacyBrowserState(request, response) {
-  response.status(201).json(await archiveLegacyBrowserState(request.user, request.body.payload));
+  const result = await archiveLegacyBrowserState(request.user, request.body.payload);
+  await recordAudit({ actor: request.user, action: 'legacy_data_imported', detail: 'Imported legacy browser data.' });
+  response.status(201).json(result);
 }
 
 // AD003: who changed whose role, and when.
@@ -105,22 +114,54 @@ export async function approveSignup(request, response) {
 }
 
 export async function rejectSignup(request, response) {
-  response.json(await rejectSignupRequest(request.params.requestId, request.user));
+  response.json(await rejectSignupRequest(request.params.requestId, request.body?.revision, request.user));
 }
 
 export async function googleOAuthSettings(request, response) {
-  const [status, clientId] = await Promise.all([googleOAuthStatus(), googleClientIdStatus()]);
+  const [status, clientId] = await Promise.all([googleOAuthStatus(), googleSignInClientIdStatus()]);
   if (!status.available || !clientId.available) {
     response.status(503).json({ detail: 'The persistent Google OAuth setting is unavailable; Google sign-in remains disabled.' });
     return;
   }
-  response.json({ ...status, clientId: clientId.clientId });
+  response.json({ ...status, configured: Boolean(clientId.clientId) });
 }
 
 export async function updateGoogleOAuthSettings(request, response) {
   const body = request.body || {};
-  if (Object.hasOwn(body, 'clientId')) await setGoogleClientId(body.clientId, request.user);
-  response.json(await setGoogleOAuthStatus(body.enabled, request.user));
+  if (Object.hasOwn(body, 'clientId')) {
+    throw new AppError(400, 'Google credentials are backend-only configuration and cannot be changed in Admin Settings.');
+  }
+  const status = await setGoogleOAuthStatus(body.enabled, request.user);
+  invalidateIntegrationStatus('google_oauth');
+  await recordSettingsChange(request.user, 'Updated Google sign-in setting.');
+  response.json(status);
+}
+
+export async function googleClientIdSettings(request, response) {
+  const status = await googleClientIdStatus(request.params.provider);
+  if (!status.available) {
+    response.status(503).json({ detail: 'The Google Client ID setting could not be read. Please try again.' });
+    return;
+  }
+  response.json(status);
+}
+
+export async function updateGoogleClientIdSettings(request, response) {
+  const provider = request.params.provider;
+  const status = await setGoogleClientId(provider, request.body?.clientId, request.user);
+  const integration = { signin: 'google_oauth', drive: 'google_drive', calendar: 'google_calendar' }[provider];
+  invalidateIntegrationStatus(integration, {}, { allUsers: true });
+  await recordSettingsChange(request.user, `Updated Google ${provider} Client ID setting.`);
+  response.json(status);
+}
+
+export async function resetGoogleClientIdSettings(request, response) {
+  const provider = request.params.provider;
+  const status = await resetGoogleClientId(provider);
+  const integration = { signin: 'google_oauth', drive: 'google_drive', calendar: 'google_calendar' }[provider];
+  invalidateIntegrationStatus(integration, {}, { allUsers: true });
+  await recordSettingsChange(request.user, `Reset Google ${provider} Client ID to its backend environment default.`);
+  response.json(status);
 }
 
 export async function recaptchaSettings(request, response) {
@@ -133,7 +174,10 @@ export async function recaptchaSettings(request, response) {
 }
 
 export async function updateRecaptchaSettings(request, response) {
-  response.json(await setRecaptchaStatus(request.body.enabled, request.user, request.body.siteKey));
+  const status = await setRecaptchaStatus(request.body.enabled, request.user, request.body.siteKey);
+  invalidateIntegrationStatus('recaptcha');
+  await recordSettingsChange(request.user, 'Updated reCAPTCHA settings.');
+  response.json(status);
 }
 
 export async function mapPickerSettings(request, response) {
@@ -146,7 +190,9 @@ export async function mapPickerSettings(request, response) {
 }
 
 export async function updateMapPickerSettings(request, response) {
-  response.json(await setMapPickerStatus(request.body.enabled, request.user, request.body.tileProviderApiKey));
+  const status = await setMapPickerStatus(request.body.enabled, request.user, request.body.tileProviderApiKey);
+  await recordSettingsChange(request.user, 'Updated map picker settings.');
+  response.json(status);
 }
 
 export async function googleCalendarSettings(request, response) {
@@ -159,7 +205,72 @@ export async function googleCalendarSettings(request, response) {
 }
 
 export async function updateGoogleCalendarSettings(request, response) {
-  response.json(await setGoogleCalendarSettingStatus(request.body.enabled, request.user));
+  const status = await setGoogleCalendarSettingStatus(request.body.enabled, request.user);
+  invalidateIntegrationStatus('google_calendar', { userId: request.user?._id });
+  await recordSettingsChange(request.user, 'Updated Google Calendar settings.');
+  response.json(status);
+}
+
+export async function googleDriveSettings(request, response) {
+  const user = await User.findById(request.user._id)
+    .select('+googleDriveRefreshTokenEncrypted +googleDriveOAuthClientId')
+    .lean();
+  const status = await googleDriveConnectionStatus(user);
+  if (!status.settingAvailable) {
+    response.status(503).json({ detail: 'The persistent Google Drive setting is unavailable.' });
+    return;
+  }
+  response.json(status);
+}
+
+export async function updateGoogleDriveSettings(request, response) {
+  await setGoogleDriveEnabled(request.body.enabled, request.user);
+  invalidateIntegrationStatus('google_drive', { userId: request.user?._id });
+  const status = await googleDriveSettingsResult(request.user._id);
+  await recordSettingsChange(request.user, 'Updated Google Drive settings.');
+  response.json(status);
+}
+
+async function googleDriveSettingsResult(userId) {
+  const user = await User.findById(userId)
+    .select('+googleDriveRefreshTokenEncrypted +googleDriveOAuthClientId')
+    .lean();
+  return googleDriveConnectionStatus(user);
+}
+
+export async function resetGoogleDriveSettings(request, response) {
+  const status = await resetGoogleDriveIntegration(request.user._id, request.user);
+  invalidateIntegrationStatus('google_drive', { userId: request.user?._id });
+  await recordSettingsChange(request.user, 'Reset Google Drive integration.');
+  response.json(status);
+}
+
+export async function saveAdminReportToGoogleDrive(request, response) {
+  const file = await saveAttendanceReportToDrive({
+    userId: request.user._id,
+    reportType: request.params.reportType,
+    filename: request.get('x-report-filename'),
+    pdf: request.body,
+  });
+  await recordAudit({
+    actor: request.user,
+    action: 'report_exported',
+    detail: `Exported the ${request.params.reportType} attendance report to Google Drive.`,
+  });
+  response.status(file.duplicate ? 200 : 201).json(file);
+}
+
+export async function logAdminReportExport(request, response) {
+  const reportType = request.body?.reportType;
+  if (!['student', 'faculty'].includes(reportType)) {
+    throw new ValidationError({ reportType: 'Choose a valid attendance report type.' });
+  }
+  await recordAudit({
+    actor: request.user,
+    action: 'report_exported',
+    detail: `Downloaded the ${reportType} attendance report.`,
+  });
+  response.status(204).end();
 }
 
 export async function pushNotificationsSettings(request, response) {
@@ -185,6 +296,8 @@ export async function updatePushNotificationsSettings(request, response) {
       setFirebaseWebConfig(body.firebaseWebConfig, request.user),
       pushNotificationsSettingStatus(),
     ]);
+    invalidateIntegrationStatus('firebase_messaging');
+    await recordSettingsChange(request.user, 'Updated push notification web configuration.');
     response.json({ ...status, ...webConfig, configured: pushNotificationConfiguration().configured });
     return;
   }
@@ -193,6 +306,8 @@ export async function updatePushNotificationsSettings(request, response) {
       resetFirebaseWebConfig(),
       pushNotificationsSettingStatus(),
     ]);
+    invalidateIntegrationStatus('firebase_messaging');
+    await recordSettingsChange(request.user, 'Reset push notification web configuration.');
     response.json({ ...status, ...webConfig, configured: pushNotificationConfiguration().configured });
     return;
   }
@@ -205,6 +320,8 @@ export async function updatePushNotificationsSettings(request, response) {
     return;
   }
   const status = await setPushNotificationsSettingStatus(body.enabled, request.user);
+  invalidateIntegrationStatus('firebase_messaging');
+  await recordSettingsChange(request.user, 'Updated push notification setting.');
   response.json({ ...status, ...webConfig, configured: pushNotificationConfiguration().configured });
 }
 
@@ -246,16 +363,16 @@ export async function updateUser(request, response) {
 }
 
 export async function deleteUser(request, response) {
-  await deleteAdminUser(request.params.accountId, request.user);
+  await deleteAdminUser(request.params.accountId, request.body?.revision, request.user);
   response.status(204).end();
 }
 
 export async function archiveUser(request, response) {
-  response.json(await archiveAdminUser(request.params.accountId, request.user));
+  response.json(await archiveAdminUser(request.params.accountId, request.body?.revision, request.user));
 }
 
 export async function restoreUser(request, response) {
-  response.json(await restoreArchivedAdminUser(request.params.accountId, request.user));
+  response.json(await restoreArchivedAdminUser(request.params.accountId, request.body?.revision, request.user));
 }
 
 export async function createAttendance(request, response) {
@@ -267,16 +384,16 @@ export async function updateAttendance(request, response) {
 }
 
 export async function removeAttendance(request, response) {
-  await deleteAttendance(request.params.recordId);
+  await deleteAttendance(request.params.recordId, request.body?.revision, request.user);
   response.status(204).end();
 }
 
 export async function createOrUpdateForm(request, response) {
-  const result = await saveForm(request.body);
+  const result = await saveForm(request.body, request.user);
   response.status(request.body.id ? 200 : 201).json(result);
 }
 
 export async function removeForm(request, response) {
-  await deleteForm(request.params.formId);
+  await deleteForm(request.params.formId, request.body?.revision, request.user);
   response.status(204).end();
 }

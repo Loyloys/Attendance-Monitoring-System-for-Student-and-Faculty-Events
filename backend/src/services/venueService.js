@@ -3,17 +3,20 @@
  * when creating an event.
  *
  * THE ONE INVARIANT THIS FILE EXISTS TO PROTECT: an EVENT IS A SNAPSHOT.
- * Selecting a saved venue copies its numbers into the event; the event then
- * stores its own `venueLatitude` / `venueLongitude` / `venueRadiusMeters`, and
- * holds NO reference back to the saved venue. That is why editing or deleting a
- * saved venue cannot move the check-in zone of an event that already used it -
- * attendance already recorded against those coordinates stays meaningful.
+ * A saved venue has no reference from an event. New events reuse its name only
+ * and must receive a fresh location; deleting a saved venue therefore cannot
+ * alter an event, its attendance, or its historical venue snapshot.
  *
  * This is why there is deliberately no `venueId` on Event and no cascade here.
  * Adding one would create exactly the silent-update hazard this avoids.
  */
 import { Venue } from '../models/index.js';
 import { ValidationError, NotFoundError } from '../utils/errors.js';
+import {
+  assertRevision,
+  deleteOneWithRevision,
+  saveWithRevision,
+} from '../utils/optimisticConcurrency.js';
 
 const numberOrNull = (value) => {
   if (value === undefined || value === null || value === '') return null;
@@ -78,6 +81,7 @@ function validateVenue(data, current = null) {
 export function serializeVenue(venue) {
   return {
     id: venue._id,
+    revision: Number.isSafeInteger(venue.revision) ? venue.revision : 0,
     name: venue.name,
     note: venue.note ?? '',
     latitude: venue.latitude,
@@ -102,13 +106,17 @@ export async function createVenue(data) {
 export async function updateVenue(venueId, data) {
   const venue = await Venue.findById(venueId);
   if (!venue) throw new NotFoundError('Saved venue not found.');
+  const expectedRevision = data.revision;
+  assertRevision(venue, expectedRevision);
   Object.assign(venue, validateVenue(data, venue));
-  await venue.save();
+  await saveWithRevision(venue, expectedRevision);
   return serializeVenue(venue);
 }
 
-export async function removeVenue(venueId) {
-  const venue = await Venue.findByIdAndDelete(venueId);
+export async function removeVenue(venueId, expectedRevision) {
+  const venue = await Venue.findById(venueId);
   if (!venue) throw new NotFoundError('Saved venue not found.');
+  assertRevision(venue, expectedRevision);
+  await deleteOneWithRevision(Venue, venue._id, expectedRevision);
   return serializeVenue(venue);
 }

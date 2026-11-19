@@ -1,5 +1,6 @@
 import { Announcement } from '../models/index.js';
 import { ValidationError } from '../utils/errors.js';
+import { recordAudit } from './auditService.js';
 import { sendAnnouncementPush } from './pushNotificationService.js';
 
 function serialize(row) {
@@ -31,7 +32,14 @@ export async function createAnnouncement(data, actor) {
     message,
     audience,
     createdBy: actor._id,
-    createdByName: `${actor.firstName || ''} ${actor.lastName || ''}`.trim() || actor.username,
+    createdByName: actor.profile?.displayName
+      || `${actor.firstName || ''} ${actor.lastName || ''}`.trim()
+      || actor.username,
+  });
+  await recordAudit({
+    actor,
+    action: 'announcement_created',
+    detail: `Created announcement "${title}" for ${audience === 'all' ? 'all users' : audience}.`,
   });
   const announcement = serialize(row);
   let notificationDelivery;

@@ -15,7 +15,7 @@ test('archiving an event hides it from students and lets an administrator restor
 
   assert.ok((await student.get('/api/events/')).body.some((row) => row.id === event._id));
 
-  const archived = await send(admin, 'post', `/api/admin/events/${event._id}/archive/`);
+  const archived = await send(admin, 'post', `/api/admin/events/${event._id}/archive/`, { revision: event.revision });
   assert.equal(archived.status, 200, JSON.stringify(archived.body));
 
   const stored = await getModels().Event.findById(event._id).lean();
@@ -30,7 +30,7 @@ test('archiving an event hides it from students and lets an administrator restor
   assert.ok(listed, 'archived event still listed for administrators');
   assert.ok(listed.archivedAt, 'archived event reports archivedAt');
 
-  const restored = await send(admin, 'post', `/api/admin/events/${event._id}/restore/`);
+  const restored = await send(admin, 'post', `/api/admin/events/${event._id}/restore/`, { revision: archived.body.revision });
   assert.equal(restored.status, 200, JSON.stringify(restored.body));
   assert.equal((await getModels().Event.findById(event._id).lean()).archivedAt, null);
   assert.ok((await student.get('/api/events/')).body.some((row) => row.id === event._id));
@@ -58,14 +58,14 @@ test('archiving works on an event whose record is missing an unrelated required 
 
   const { agent: admin } = await login('ADM001');
 
-  const archived = await send(admin, 'post', `/api/admin/events/${event._id}/archive/`);
+  const archived = await send(admin, 'post', `/api/admin/events/${event._id}/archive/`, { revision: event.revision });
   assert.equal(archived.status, 200, JSON.stringify(archived.body));
 
   const stored = await getModels().Event.findById(event._id).lean();
   assert.ok(stored.archivedAt, 'the archive timestamp was written');
   assert.equal(stored.venue, undefined, 'the unrelated missing field was not invented');
 
-  const restored = await send(admin, 'post', `/api/admin/events/${event._id}/restore/`);
+  const restored = await send(admin, 'post', `/api/admin/events/${event._id}/restore/`, { revision: archived.body.revision });
   assert.equal(restored.status, 200, JSON.stringify(restored.body));
   assert.equal((await getModels().Event.findById(event._id).lean()).archivedAt, null);
 });
@@ -75,9 +75,11 @@ test('archiving twice and restoring an event that is not archived are both refus
   const event = await createEvent(adminUser.user, { audience: 'all' });
   const { agent: admin } = await login('ADM001');
 
-  assert.equal((await send(admin, 'post', `/api/admin/events/${event._id}/restore/`)).status, 400);
-  assert.equal((await send(admin, 'post', `/api/admin/events/${event._id}/archive/`)).status, 200);
-  assert.equal((await send(admin, 'post', `/api/admin/events/${event._id}/archive/`)).status, 400);
+  assert.equal((await send(admin, 'post', `/api/admin/events/${event._id}/restore/`, { revision: event.revision })).status, 400);
+  assert.equal((await send(admin, 'post', `/api/admin/events/${event._id}/archive/`, { revision: event.revision + 1 })).status, 409);
+  const archived = await send(admin, 'post', `/api/admin/events/${event._id}/archive/`, { revision: event.revision });
+  assert.equal(archived.status, 200);
+  assert.equal((await send(admin, 'post', `/api/admin/events/${event._id}/archive/`, { revision: archived.body.revision })).status, 400);
 });
 
 test('an archived event leaves the faculty working list and cannot be archived by a student', async () => {
@@ -92,7 +94,7 @@ test('an archived event leaves the faculty working list and cannot be archived b
   assert.ok((await faculty.get('/api/events/managed/')).body.some((row) => row.id === event._id));
 
   assert.equal((await send(student, 'post', `/api/admin/events/${event._id}/archive/`)).status, 403);
-  assert.equal((await send(admin, 'post', `/api/admin/events/${event._id}/archive/`)).status, 200);
+  assert.equal((await send(admin, 'post', `/api/admin/events/${event._id}/archive/`, { revision: event.revision })).status, 200);
 
   assert.ok(!(await faculty.get('/api/events/managed/')).body.some((row) => row.id === event._id));
   assert.ok(!(await student.get('/api/events/')).body.some((row) => row.id === event._id));

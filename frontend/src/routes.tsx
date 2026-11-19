@@ -57,11 +57,11 @@ export default function AppRoutes() {
 
       {/* Existing bookmarks now resolve to the same event-attendance workspace. */}
       <Route path="/student/dashboard" element={<Navigate to="/portal?view=dashboard" replace />} />
-      <Route path="/student/attendance" element={<Navigate to="/portal?view=attendance" replace />} />
+      <Route path="/student/attendance" element={<Navigate to="/portal?view=dashboard" replace />} />
       <Route path="/lecturer/dashboard" element={<Navigate to="/portal?view=dashboard" replace />} />
-      <Route path="/lecturer/mark-attendance" element={<Navigate to="/portal?view=attendance" replace />} />
+      <Route path="/lecturer/mark-attendance" element={<Navigate to="/portal?view=dashboard" replace />} />
       <Route path="/faculty/dashboard" element={<Navigate to="/portal?view=dashboard" replace />} />
-      <Route path="/faculty/mark-attendance" element={<Navigate to="/portal?view=attendance" replace />} />
+      <Route path="/faculty/mark-attendance" element={<Navigate to="/portal?view=dashboard" replace />} />
 
       <Route path="/admin/dashboard" element={<RequireAuth allowedRoles={['admin']}><AdminPageWrapper><AdminWorkspace /></AdminPageWrapper></RequireAuth>} />
       {/* AD003.3: review of email-only signup requests; approval creates the User. */}

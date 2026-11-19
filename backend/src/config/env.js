@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isIP } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 
@@ -15,6 +16,22 @@ const numberValue = (value, fallback) => {
   return Number.isFinite(parsed) ? parsed : fallback;
 };
 
+const positiveIntegerValue = (value, fallback) => {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+function validProxyAddress(address) {
+  const [ip, prefix, ...extra] = address.split('/');
+  const version = isIP(ip);
+  if (!version || extra.length) return false;
+  if (prefix === undefined) return true;
+  if (!/^\d+$/.test(prefix)) return false;
+  const bits = version === 4 ? 32 : 128;
+  const mask = Number(prefix);
+  return mask > 0 && mask <= bits;
+}
+
 const nodeEnvironment = process.env.NODE_ENV || 'development';
 const sessionSecret = process.env.SESSION_SECRET || 'development-only-change-this-session-secret';
 
@@ -22,7 +39,27 @@ const loginFailureLimit = numberValue(process.env.LOGIN_FAILURE_LIMIT, 5);
 // Google sign-in gets its own request budget, configurable so a test run can
 // raise it. The default is unchanged and still derived from the password
 // failure limit, because the two flows have genuinely different risk profiles.
-const googleAuthRateLimit = numberValue(process.env.GOOGLE_AUTH_RATE_LIMIT, Math.max(loginFailureLimit * 12, 60));
+const googleAuthRateLimit = positiveIntegerValue(
+  process.env.GOOGLE_AUTH_RATE_LIMIT,
+  Math.max(loginFailureLimit * 12, 60),
+);
+const apiRateLimit = positiveIntegerValue(process.env.API_RATE_LIMIT, nodeEnvironment === 'production' ? 300 : 2_000);
+const loginRateLimit = positiveIntegerValue(
+  process.env.LOGIN_RATE_LIMIT,
+  nodeEnvironment === 'production' ? 120 : 2_000,
+);
+const emailActionRateLimit = positiveIntegerValue(
+  process.env.EMAIL_ACTION_RATE_LIMIT,
+  nodeEnvironment === 'production' ? 5 : 10,
+);
+const trustedProxyAddresses = (process.env.TRUSTED_PROXY_ADDRESSES || '')
+  .split(',')
+  .map((address) => address.trim())
+  .filter(Boolean);
+
+if (trustedProxyAddresses.some((address) => !validProxyAddress(address))) {
+  throw new Error('TRUSTED_PROXY_ADDRESSES must contain only explicit IP addresses or non-wildcard CIDRs.');
+}
 
 if (nodeEnvironment === 'production' && sessionSecret.length < 32) {
   throw new Error('SESSION_SECRET must contain at least 32 characters in production.');
@@ -90,20 +127,53 @@ export const env = Object.freeze({
     .split(',')
     .map((origin) => origin.trim())
     .filter(Boolean),
+  trustedProxyAddresses,
   secureCookies: booleanValue(process.env.SECURE_COOKIES, nodeEnvironment === 'production'),
   loginFailureLimit: loginFailureLimit,
   googleAuthRateLimit,
-  loginFailureWindowSeconds: numberValue(process.env.LOGIN_FAILURE_WINDOW_SECONDS, 60),
+  apiRateLimit,
+  studentApiRateLimit: positiveIntegerValue(
+    process.env.API_STUDENT_RATE_LIMIT,
+    nodeEnvironment === 'production' ? 240 : apiRateLimit,
+  ),
+  facultyApiRateLimit: positiveIntegerValue(
+    process.env.API_FACULTY_RATE_LIMIT,
+    nodeEnvironment === 'production' ? 360 : apiRateLimit,
+  ),
+  adminApiRateLimit: positiveIntegerValue(
+    process.env.API_ADMIN_RATE_LIMIT,
+    nodeEnvironment === 'production' ? 480 : apiRateLimit,
+  ),
+  emailActionRateLimit,
+  loginRateLimit,
+  loginIdentifierRateLimit: positiveIntegerValue(process.env.LOGIN_IDENTIFIER_RATE_LIMIT, 20),
+  emailActionIpRateLimit: positiveIntegerValue(process.env.EMAIL_ACTION_IP_RATE_LIMIT, 120),
+  attendanceWriteRateLimit: positiveIntegerValue(process.env.ATTENDANCE_WRITE_RATE_LIMIT, 30),
+  reportGenerationRateLimit: positiveIntegerValue(process.env.REPORT_GENERATION_RATE_LIMIT, 6),
+  driveUploadRateLimit: positiveIntegerValue(process.env.DRIVE_UPLOAD_RATE_LIMIT, 3),
+  driveUploadConcurrency: positiveIntegerValue(process.env.DRIVE_UPLOAD_CONCURRENCY, 3),
+  adminSettingsPinRateLimit: positiveIntegerValue(
+    process.env.ADMIN_SETTINGS_PIN_RATE_LIMIT,
+    nodeEnvironment === 'production' ? 10 : 30,
+  ),
+  integrationValidationRateLimit: positiveIntegerValue(
+    process.env.INTEGRATION_VALIDATION_RATE_LIMIT,
+    nodeEnvironment === 'production' ? 6 : 20,
+  ),
+  loginFailureWindowSeconds: positiveIntegerValue(process.env.LOGIN_FAILURE_WINDOW_SECONDS, 60),
   loginLockSeconds: numberValue(process.env.LOGIN_LOCK_SECONDS, 30),
   sqliteSource: path.resolve(sourceDir, process.env.SQLITE_SOURCE || '../legacy/django/db.sqlite3'),
   migrationBackupDir: path.resolve(sourceDir, process.env.MIGRATION_BACKUP_DIR || './backups'),
-  googleClientId: (process.env.GOOGLE_CLIENT_ID || '').trim(),
-  googleClientSecret: (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
-  googleCalendarRedirectUri: (
-    process.env.GOOGLE_CALENDAR_REDIRECT_URI
-    || (nodeEnvironment === 'production' ? '' : 'http://localhost:8000/api/auth/google/calendar/callback/')
-  ).trim(),
-  googleCalendarId: (process.env.GOOGLE_CALENDAR_ID || 'primary').trim(),
+  // Sign-in verifies Identity Services ID tokens and does not use a client
+  // secret. Drive and Calendar have independent OAuth clients and callbacks.
+  googleSignInClientId: (process.env.CUSTOM_GOOGLE_CLIENT_ID || '').trim(),
+  googleDriveClientId: (process.env.GOOGLE_DRIVE_CLIENT_ID || '').trim(),
+  googleDriveClientSecret: (process.env.GOOGLE_DRIVE_CLIENT_SECRET || '').trim(),
+  googleDriveRedirectUri: (process.env.GOOGLE_DRIVE_REDIRECT_URI || '').trim(),
+  googleCalendarClientId: (process.env.GOOGLE_CALENDAR_CLIENT_ID || '').trim(),
+  googleCalendarClientSecret: (process.env.GOOGLE_CALENDAR_CLIENT_SECRET || '').trim(),
+  googleCalendarRedirectUri: (process.env.GOOGLE_CALENDAR_REDIRECT_URI || '').trim(),
+  googleCalendarId: (process.env.GOOGLE_CALENDAR_ID || '').trim(),
   googleAllowedIssuers: (process.env.GOOGLE_ALLOWED_ISSUERS || 'accounts.google.com,https://accounts.google.com')
     .split(',')
     .map((issuer) => issuer.trim())

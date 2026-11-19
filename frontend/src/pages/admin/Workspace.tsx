@@ -1,19 +1,19 @@
 import { useEffect, useCallback, useRef, useState } from 'react';
 import {
-  Activity, AlertCircle, Archive, ArrowRight, BarChart3, CalendarDays, CheckCircle2, Clock,
-  ClipboardCheck, Download, Edit3, FileCheck, FileText, KeyRound, MessageSquare, Plus, Search, ShieldCheck, Trash2, UserCheck, Users, X,
+  Activity, AlertCircle, Archive, ArrowRight, CalendarDays, CheckCircle2,
+  ClipboardCheck, Download, Edit3, FileCheck, FileText, KeyRound, Plus, Search, Trash2, UserCheck, Users, X,
 } from 'lucide-react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { AuthService } from '../../data/authService';
 import { eventApi, type AdminEventCreated, type AdminEventRequest, type AdminEventUpdated, type AdminSignupRequest, type SavedVenue } from '../../data/eventApi';
 import {
-  addAttendance, addUser, correctAttendance,
-  eventParticipationLabel, getAttendanceCounts, getAttendancePercentage, getFormResults, getLiveEvent,
+  addAttendance, correctAttendance,
+  eventParticipationLabel, getAttendanceCounts, getLiveEvent,
   initializeAdminState, loadUserRegistrations,
-  removeAttendance, removeForm, refreshAdminState, removeUser, restoreUser, reportRows, saveForm,
+  removeAttendance, refreshAdminState, removeUser, restoreUser, reportRows,
   updateUser, useAdminState,
-  type AdminAttendanceRecord, type AdminEvent, type AdminRole, type AdminState, type AdminUserAccount,
-  type AdminUserRegistrationDetail, type AdminEventRegistrant, type AttendanceStatus, type EvaluationForm, type EventAudience,
+  type AdminEvent, type AdminRole, type AdminState, type AdminUserAccount,
+  type AdminUserRegistrationDetail, type AdminEventRegistrant, type AttendanceStatus, type EventAudience,
   type AccountStatus,
 } from '../../data/adminStore';
 import Button from '../../components/common/Button';
@@ -21,6 +21,12 @@ import { StatusBadge } from '../../components/common/StatusBadge';
 import EventQrPanel from '../../components/common/EventQRCode';
 import GoogleCalendarLink from '../../components/event/GoogleCalendarLink';
 import { createAttendanceReportPdfBlob } from '../../utils/attendanceReportPdf';
+import { eventDateTimeInputToIso, isoToEventDateTimeInput } from '../../utils/eventTime';
+import {
+  findActiveEventNameDuplicate,
+  hasCompleteFreshVenueLocation,
+  savedVenueSelection,
+} from '../../utils/eventFormRules';
 
 import MapVenuePicker, { type Coordinate } from '../../components/admin/MapVenuePicker';
 import UseMyLocation from '../../components/admin/UseMyLocation';
@@ -75,6 +81,7 @@ type EventForm = {
   venueRadiusMeters?: number;
   geofenceType: 'circle' | 'polygon';
   geofencePolygon: Coordinate[];
+  requiresFreshVenueLocation: boolean;
 };
 
 const emptyUserForm: UserForm = { name: '', username: '', email: '', contact: '', role: 'Student', department: '', password: '' };
@@ -92,10 +99,22 @@ const emptyEventForm: EventForm = {
   requiredAttendanceMinutes: '',
   geofenceType: 'circle',
   geofencePolygon: [],
+  requiresFreshVenueLocation: false,
 };
 const inputClass = 'w-full rounded-xl border border-[#E2E3DF] bg-white px-3 py-2.5 text-sm text-[#10203B] outline-none transition placeholder:text-[#94A3B8] focus:border-[#F97316] focus:ring-2 focus:ring-[#F97316]/15';
 const labelClass = 'mb-1.5 block text-[10px] font-bold uppercase tracking-[0.16em] text-[#64748B]';
 const panelClass = 'rounded-2xl border border-[#E2E3DF] bg-white shadow-xl';
+
+function todayInManila(): string {
+  const parts = new Intl.DateTimeFormat('en', {
+    timeZone: 'Asia/Manila',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
 
 /**
  * Live-refresh budget for the administrator workspace.
@@ -120,91 +139,6 @@ function statusTone(status: string): 'success' | 'warning' | 'error' | 'info' {
 
 function initials(name: string) { return name.split(' ').filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase(); }
 
-/**
- * GST008: presentation helpers for duration-based qualification.
- *
- * EVERY ONE OF THESE READS A SERVER VALUE. None of them computes elapsed time,
- * ticks a counter, or infers progress from how long the page has been open -
- * verified time arrives as `verifiedSeconds` and is only ever formatted here.
- */
-
-/** Seconds as `m:ss`, the form the admin table shows. */
-function duration(totalSeconds: number): string {
-  const s = Math.max(0, Math.floor(totalSeconds));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-}
-
-/** Verified in-zone time, or an honest "no data" rather than a fabricated zero. */
-function verifiedLabel(record: AdminAttendanceRecord): string {
-  if (record.qualification === undefined) return 'Not required';
-  if (typeof record.verifiedSeconds !== 'number') return 'Unknown';
-  return duration(record.verifiedSeconds);
-}
-
-/** The requirement, or "Not required" when the event asks for no duration. */
-function requiredLabel(record: AdminAttendanceRecord): string {
-  if (record.qualification === undefined) return 'Not required';
-  if (typeof record.requiredAttendanceMinutes !== 'number') return 'Not configured';
-  return `${record.requiredAttendanceMinutes} min`;
-}
-
-/**
- * Progress toward the requirement, from the two server numbers.
- *
- * Returns null when there is nothing meaningful to show, so the caller can
- * render an em dash instead of a misleading 0%.
- */
-function progressLabel(record: AdminAttendanceRecord): string | null {
-  if (record.qualification === undefined) return null;
-  if (typeof record.requiredAttendanceMinutes !== 'number' || record.requiredAttendanceMinutes <= 0) return null;
-  const verified = record.verifiedSeconds ?? 0;
-  const percent = Math.min(100, Math.round((verified / (record.requiredAttendanceMinutes * 60)) * 100));
-  return `${percent}% (${duration(verified)} of ${record.requiredAttendanceMinutes}:00)`;
-}
-
-/**
- * The latest location verdict.
- *
- * 'Unknown/Stale' is a real, meaningful state - it is what a record with no
- * accepted observation, or one that has gone quiet, actually is. It is never
- * rendered as 'Inside', and an absent value is never rendered as a zero.
- */
-function locationLabel(record: AdminAttendanceRecord): string {
-  if (record.qualification === undefined) return 'Not required';
-  if (!record.lastLocationAt) return 'Unknown / stale';
-  if (record.locationState === 'inside') return 'Inside';
-  if (record.locationState === 'outside') return 'Outside';
-  return 'Unknown / stale';
-}
-
-function locationTone(record: AdminAttendanceRecord): 'success' | 'warning' | 'error' | 'info' {
-  if (record.locationState === 'inside') return 'success';
-  if (record.locationState === 'outside') return 'warning';
-  return 'info';
-}
-
-function trackingLabel(record: AdminAttendanceRecord): string {
-  if (record.qualification === undefined) return 'Not required';
-  if (record.trackingState === 'tracking') return 'Tracking';
-  if (record.trackingState === 'paused') return 'Paused';
-  if (record.trackingState === 'ended') return 'Ended';
-  return 'Not started';
-}
-
-/**
- * 'Pending' has its own tone: it is NOT a success and must never be coloured
- * like 'Present', because doing so is exactly the "pending counted as present"
- * mistake this whole feature exists to prevent.
- */
-function qualificationTone(record: AdminAttendanceRecord): 'success' | 'warning' | 'error' | 'info' {
-  if (record.qualification === undefined) return 'info';
-  if (record.manualOverride) return 'info';
-  if (record.qualification === 'Present') return 'success';
-  if (record.qualification === 'Late') return 'warning';
-  if (record.qualification === 'Absent') return 'error';
-  return 'info';
-}
-
 function Modal({ title, description, onClose, children }: { title: string; description?: string; onClose: () => void; children: React.ReactNode }) {
   return <div className="fixed inset-0 z-[100] flex items-center justify-center p-4"><button type="button" aria-label="Close dialog" className="absolute inset-0 bg-slate-900/45 backdrop-blur-sm" onClick={onClose} /><section className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[#E2E3DF] bg-[#151a23] p-6 shadow-2xl"><div className="mb-5 flex items-start justify-between gap-4"><div><h2 className="text-xl font-bold text-[#10203B]">{title}</h2>{description && <p className="mt-1 text-sm text-[#64748B]">{description}</p>}</div><button type="button" onClick={onClose} className="rounded-lg p-2 text-[#64748B] hover:bg-[#FAF9F5] hover:text-[#10203B]" aria-label="Close"><X size={18} /></button></div>{children}</section></div>;
 }
@@ -222,11 +156,11 @@ function UserEditor({ form, editingId, setForm, onSubmit, onClose, error }: { fo
     <label><span className={labelClass}>Full name</span><input className={inputClass} value={form.name} onChange={event => set('name', event.target.value)} required /></label>
     <label><span className={labelClass}>Account ID</span><input className={inputClass} value={form.id || ''} onChange={event => set('id', event.target.value)} placeholder="STU011 / EMP004 / ADM004" required readOnly={Boolean(editingId)} /></label>
     <label><span className={labelClass}>Username</span><input className={inputClass} value={form.username} onChange={event => set('username', event.target.value)} required /></label>
-    <label><span className={labelClass}>Email</span><input type="email" className={inputClass} value={form.email} onChange={event => set('email', event.target.value)} required /></label>
-    <label><span className={labelClass}>Contact details</span><input className={inputClass} value={form.contact} onChange={event => set('contact', event.target.value)} placeholder="Phone or email" required /></label>
+    <label><span className={labelClass}>Email</span><input type="email" className={inputClass} value={form.email} onChange={event => set('email', event.target.value)} pattern={editingId ? '[^@]+@(gmail\\.com|student\\.buksu\\.edu\\.ph)' : undefined} title={editingId ? 'Use a @gmail.com or @student.buksu.edu.ph email address.' : undefined} required /></label>
+    <label><span className={labelClass}>Contact details</span><input className={inputClass} value={form.contact} onChange={event => set('contact', editingId ? event.target.value.replace(/[^0-9]/g, '') : event.target.value)} inputMode={editingId ? 'numeric' : undefined} pattern={editingId ? '[0-9]+' : undefined} title={editingId ? 'Enter numbers only.' : undefined} placeholder={editingId ? 'Phone number' : 'Phone or email'} required /></label>
     <label><span className={labelClass}>Department / course</span><select className={inputClass} value={form.department} onChange={event => set('department', event.target.value)} required><option value="" disabled>Select department or program</option>{form.department && !DEPARTMENTS.includes(form.department) && <option value={form.department}>{form.department}</option>}{DEPARTMENTS.map(option => <option key={option} value={option}>{option}</option>)}</select></label>
     <label><span className={labelClass}>Role</span><select className={inputClass} value={form.role} onChange={event => set('role', event.target.value)}><option>Student</option><option>Faculty</option><option>Admin</option></select></label>
-    <label><span className={labelClass}>{form.id ? 'New password (optional)' : 'Temporary password'}</span><input type="password" className={inputClass} value={form.password} onChange={event => set('password', event.target.value)} required={!form.id} /></label>
+    {!editingId && <label><span className={labelClass}>Temporary password</span><input type="password" className={inputClass} value={form.password} onChange={event => set('password', event.target.value)} required /></label>}
     {error && <p className="rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-sm text-rose-200 sm:col-span-2">{error}</p>}
     <div className="flex justify-end gap-3 sm:col-span-2"><Button variant="glass" onClick={onClose}>Cancel</Button><Button type="submit">{form.id ? 'Save changes' : 'Create account'}</Button></div>
   </form></Modal>;
@@ -234,28 +168,20 @@ function UserEditor({ form, editingId, setForm, onSubmit, onClose, error }: { fo
 
 
 /**
- * "Select saved venue": applies a stored geofence template to the form.
- *
- * THIS COPIES, IT DOES NOT LINK. Choosing a venue writes the numbers into the
- * form fields, and the event then stores its own copy. No reference to the
- * saved venue is kept on the event, so editing or deleting a saved venue later
- * cannot move the check-in zone of an event that already used it - attendance
- * already recorded against those coordinates stays meaningful.
- *
- * That is also why an event edited by hand is safe: the picker starts on
- * "Custom coordinates", nothing is applied unless an administrator explicitly
- * chooses a venue, and manually typed values are never overwritten on load.
- *
- * The default attendance minutes are a STARTING VALUE for the minutes field.
- * They remain freely editable per event and are not re-applied on save.
+ * Saved venues are name templates for new events. Existing event edits keep
+ * their historical snapshot unless the administrator explicitly applies a
+ * saved venue while editing.
  */
-function VenuePicker({ venues, selectedId, onApply, onAdd, adding, error }: {
+function VenuePicker({ venues, selectedId, onApply, onAdd, onDelete, adding, deleting, error, deleteMessage }: {
   venues: SavedVenue[];
   selectedId: string;
   onApply: (venue: SavedVenue | null) => void;
   onAdd: (name?: string) => void;
+  onDelete: (venue: SavedVenue) => void;
   adding: boolean;
+  deleting: boolean;
   error: string;
+  deleteMessage: string;
 }) {
   const selected = venues.find(venue => venue.id === selectedId);
   const [query, setQuery] = useState(selected?.name || '');
@@ -287,6 +213,9 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, adding, error }: {
       <Button type="button" variant="glass" onClick={() => onAdd(query)} disabled={adding} data-testid="add-venue">
         {adding ? 'Saving…' : 'Add venue'}
       </Button>
+      {selected && <Button type="button" variant="glass" onClick={() => onDelete(selected)} disabled={deleting} data-testid="delete-saved-venue">
+        {deleting ? 'Deleting…' : 'Delete saved venue'}
+      </Button>}
     </div>
     {venues.length === 0 && (
       <p className="mt-3 text-xs leading-5 text-[#64748B]" data-testid="saved-venue-empty">
@@ -299,39 +228,42 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, adding, error }: {
       </p>
     )}
     {error && <p className="mt-2 text-xs text-rose-600" data-testid="saved-venue-error">{error}</p>}
+    {deleteMessage && <p role="status" className="mt-2 text-xs text-emerald-700" data-testid="saved-venue-delete-success">{deleteMessage}</p>}
   </div>;
 }
 
-function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, venueSelectedId, setVenueSelectedId, setVenueError, venueError, addingVenue, saveCurrentAsVenue, mapPickerEnabled }: { form: EventForm; setForm: React.Dispatch<React.SetStateAction<EventForm>>; onSubmit: () => void; onClose: () => void; error: string; saving: boolean; venues: SavedVenue[]; venueSelectedId: string; setVenueSelectedId: (id: string) => void; setVenueError: (message: string) => void; venueError: string; addingVenue: boolean; saveCurrentAsVenue: (name?: string) => void; mapPickerEnabled: boolean }) {
+function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, venueSelectedId, setVenueSelectedId, setVenueError, venueError, addingVenue, saveCurrentAsVenue, deletingVenue, deleteVenueMessage, onDeleteVenue, mapPickerEnabled, isEditing }: { form: EventForm; setForm: React.Dispatch<React.SetStateAction<EventForm>>; onSubmit: () => void; onClose: () => void; error: string; saving: boolean; venues: SavedVenue[]; venueSelectedId: string; setVenueSelectedId: (id: string) => void; setVenueError: (message: string) => void; venueError: string; addingVenue: boolean; saveCurrentAsVenue: (name?: string) => void; deletingVenue: boolean; deleteVenueMessage: string; onDeleteVenue: (venue: SavedVenue) => void; mapPickerEnabled: boolean; isEditing: boolean }) {
   const set = <K extends keyof EventForm>(key: K, value: EventForm[K]) => setForm({ ...form, [key]: value });
-  /**
-   * Applies a saved venue to the form fields.
-   *
-   * `venue` (the free-text label) is only filled when it is still blank, so
-   * applying a venue to an event that already has a meaningful venue name does
-   * not silently rename it. The geofence numbers and the suggested minutes are
-   * always replaced, because choosing a venue is an explicit request for those.
-   */
+  const minEventDate = isEditing ? undefined : todayInManila();
+  const minRegistrationDeadline = isEditing ? undefined : isoToEventDateTimeInput(new Date().toISOString());
   const applyVenue = (venue: SavedVenue | null) => {
     if (!venue) return;
+    if (!isEditing) {
+      setForm(current => ({ ...current, ...savedVenueSelection(venue.name) }));
+      return;
+    }
     const hasCoords = venue.latitude !== null && venue.longitude !== null && venue.radiusMeters !== null;
-    setForm({
-      ...form,
+    setForm(current => ({
+      ...current,
       venue: venue.name,
-      venueLatitude: hasCoords ? venue.latitude! : form.venueLatitude,
-      venueLongitude: hasCoords ? venue.longitude! : form.venueLongitude,
-      venueRadiusMeters: hasCoords ? venue.radiusMeters! : form.venueRadiusMeters,
-      geofenceType: hasCoords ? 'circle' : form.geofenceType,
-      geofencePolygon: hasCoords ? [] : form.geofencePolygon,
+      venueLatitude: hasCoords ? venue.latitude! : current.venueLatitude,
+      venueLongitude: hasCoords ? venue.longitude! : current.venueLongitude,
+      venueRadiusMeters: hasCoords ? venue.radiusMeters! : current.venueRadiusMeters,
+      geofenceType: hasCoords ? 'circle' : current.geofenceType,
+      geofencePolygon: hasCoords ? [] : current.geofencePolygon,
       requiredAttendanceMinutes: venue.default_required_attendance_minutes === null
-        ? form.requiredAttendanceMinutes
+        ? current.requiredAttendanceMinutes
         : String(venue.default_required_attendance_minutes),
-    });
+    }));
   };
   return <Modal title="Schedule event" description="Set event details, attendance method, and automatic late cut-off." onClose={onClose}><form onSubmit={event => { event.preventDefault(); if (!saving) onSubmit(); }} className="grid gap-4 sm:grid-cols-2">
     <label className="sm:col-span-2"><span className={labelClass}>Event name</span><input className={inputClass} value={form.name} onChange={event => set('name', event.target.value)} required /></label>
     <label className="sm:col-span-2"><span className={labelClass}>Description</span><textarea className={inputClass} rows={2} value={form.description} onChange={event => set('description', event.target.value)} required /></label>
-    <label><span className={labelClass}>Date</span><input type="date" className={inputClass} value={form.date} onChange={event => set('date', event.target.value)} required /></label>
+    <label><span className={labelClass}>Date</span><input type="date" className={inputClass} value={form.date} min={minEventDate} onChange={event => {
+      const selectedDate = event.target.value;
+      if (minEventDate && selectedDate < todayInManila()) return;
+      set('date', selectedDate);
+    }} required /></label>
     <label><span className={labelClass}>Start time</span><input type="time" className={inputClass} value={form.start} onChange={event => set('start', event.target.value)} required /></label>
     <label><span className={labelClass}>End time</span><input type="time" className={inputClass} value={form.end} onChange={event => set('end', event.target.value)} required /></label>
     <label><span className={labelClass}>Cut-off time</span><input type="time" className={inputClass} value={form.cutoff} onChange={event => set('cutoff', event.target.value)} required /></label>
@@ -374,25 +306,32 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
     {/* The deadline only means something when registration is required, so it is
         shown exactly then. Editing is otherwise impossible rather than silently
         ignored by the server. */}
-    {form.registrationRequired && <label><span className={labelClass}>Registration deadline (blank = open until the event starts)</span><input type="datetime-local" className={inputClass} value={form.registrationDeadline} onChange={event => set('registrationDeadline', event.target.value)} /></label>}
+    {form.registrationRequired && <label><span className={labelClass}>Registration deadline (blank = open until the event starts)</span><input type="datetime-local" className={inputClass} value={form.registrationDeadline} min={minRegistrationDeadline} onChange={event => {
+      const selectedDeadline = event.target.value;
+      if (!isEditing && selectedDeadline && selectedDeadline < isoToEventDateTimeInput(new Date().toISOString())) return;
+      set('registrationDeadline', selectedDeadline);
+    }} /></label>}
     <label className="flex items-start gap-3 rounded-xl border border-[#E2E3DF] bg-[#FAF9F5] px-3 py-2.5 text-sm text-[#334155]">
       <input type="checkbox" checked={form.requiredForAttendance} onChange={event => set('requiredForAttendance', event.target.checked)} />
       <span>
         <span className="block font-semibold">Counts toward the attendance percentage</span>
-        <span className="block text-xs text-[#64748B]">Only affects the percentage shown in User management. It does not require registration and does not affect checking in.</span>
+        <span className="block text-xs text-[#64748B]">Only affects per-person percentages in Attendance Reports. It does not require registration or change check-in eligibility.</span>
       </span>
     </label>
     {/* GST006: required in-zone minutes. Left blank the event stays unconfigured, which
         is exactly how every existing event behaves - no value is invented for them. */}
-    <label><span className={labelClass}>Required Attendance Duration (minutes)</span><input type="number" min="1" max="1440" step="1" className={inputClass} value={form.requiredAttendanceMinutes} onChange={event => set('requiredAttendanceMinutes', event.target.value)} placeholder="Leave blank to disable tracking" /></label>
+    <label><span className={labelClass}>Required Attendance Duration (minutes)</span><input type="number" min="1" max="1440" step="1" className={inputClass} value={form.requiredAttendanceMinutes} onChange={event => set('requiredAttendanceMinutes', event.target.value)} placeholder="Leave blank to disable tracking" />{form.requiredAttendanceMinutes && <span className="mt-1 block text-xs text-[#64748B]">Requires a valid venue boundary and server-side attendance tracking to be enabled.</span>}</label>
     {/* GST004: geofence. All three fields must be supplied together, or the check-in zone stays off. */}
     <VenuePicker
       venues={venues}
       selectedId={venueSelectedId}
-      onApply={(venue) => { setVenueSelectedId(venue?.id ?? ''); applyVenue(venue); }}
+      onApply={(venue) => { setVenueSelectedId(venue?.id ?? ''); setVenueError(''); applyVenue(venue); }}
       onAdd={saveCurrentAsVenue}
+      onDelete={onDeleteVenue}
       adding={addingVenue}
+      deleting={deletingVenue}
       error={venueError}
+      deleteMessage={deleteVenueMessage}
     />
     {mapPickerEnabled && (
       <MapVenuePicker
@@ -407,10 +346,9 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
             venueLatitude: selection.latitude,
             venueLongitude: selection.longitude,
           }));
-          setVenueSelectedId('');
+          if (isEditing) setVenueSelectedId('');
           setVenueError('');
         }}
-        onPolygonChanged={points => set('geofencePolygon', points)}
       />
     )}
 
@@ -446,16 +384,19 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
       <UseMyLocation
         policy={{ maxAccuracyMeters: 100, maxAgeSeconds: 120 }}
         onApply={(location) => {
-          set('venueLatitude', location.latitude);
-          set('venueLongitude', location.longitude);
+          setForm(current => ({
+            ...current,
+            venueLatitude: location.latitude,
+            venueLongitude: location.longitude,
+          }));
         }}
       />
     </div>
-    <label><span className={labelClass}>Attendance boundary</span><select className={inputClass} value={form.geofenceType} onChange={event => setForm(current => ({ ...current, geofenceType: event.target.value as EventForm['geofenceType'], geofencePolygon: event.target.value === 'polygon' ? current.geofencePolygon : [] }))}><option value="circle">Circular fence</option><option value="polygon">Custom map polygon</option></select></label>
+    <label><span className={labelClass}>Attendance boundary</span><select className={inputClass} value={form.geofenceType} onChange={event => setForm(current => ({ ...current, geofenceType: event.target.value as EventForm['geofenceType'], geofencePolygon: event.target.value === 'polygon' ? current.geofencePolygon : [] }))}><option value="circle">Circular fence</option>{isEditing && form.geofenceType === 'polygon' && <option value="polygon">Existing polygon fence</option>}</select></label>
 
     {form.geofenceType === 'circle' && <label><span className={labelClass}>Check-in radius (metres)</span><input className={inputClass} type="number" min="1" max="100000" value={form.venueRadiusMeters ?? ''} onChange={event => set('venueRadiusMeters', event.target.value === '' ? undefined : Number(event.target.value))} />{form.venueRadiusMeters === undefined && <span className="mt-1 block text-xs text-[#64748B]">A radius is required to enforce the circular fence.</span>}</label>}
-    {form.geofenceType === 'polygon' && <p className="text-xs leading-5 text-[#64748B]">Use “Draw fence” on the map to add at least three vertices. The server validates the shape and determines attendance eligibility; venue selection remains separate.</p>}
-    {form.geofenceType === 'circle' && <p className="text-xs leading-5 text-[#64748B]">The selected venue coordinates are the circular fence center. Saved venues and map selections provide verified center coordinates.</p>}
+    {form.geofenceType === 'polygon' && <p className="text-xs leading-5 text-[#64748B]">This existing polygon fence is preserved for the event. New polygon fences are no longer available.</p>}
+    {form.geofenceType === 'circle' && <p className="text-xs leading-5 text-[#64748B]">The selected coordinates are the circular fence center. Saved venues provide only a name; set fresh coordinates and a radius for each new event.</p>}
     {error && <p className="rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-sm text-rose-200 sm:col-span-2">{error}</p>}
     <div className="flex justify-end gap-3 sm:col-span-2"><Button variant="glass" onClick={onClose} disabled={saving}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Schedule event'}</Button></div>
   </form></Modal>;
@@ -514,14 +455,12 @@ function UsersSection({ users }: { users: AdminUserAccount[] }) {
   const [statusFilter, setStatusFilter] = useState<'All' | AccountStatus>('All');
   const [participationFilter, setParticipationFilter] = useState<'All' | 'Registered' | 'NoRegistrations'>('All');
   const [query, setQuery] = useState('');
-  const [page, setPage] = useState(0);
   const [detailAccountId, setDetailAccountId] = useState<string | null>(null);
   const [editing, setEditing] = useState<AdminUserAccount | null | undefined>(undefined);
   const [form, setForm] = useState<UserForm>(emptyUserForm);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [setupBusyId, setSetupBusyId] = useState<string | null>(null);
-  const PAGE_SIZE = 10;
 
   // Account creation and event registration are independent facts, so each is
   // filtered independently. An active account with no registrations is valid.
@@ -533,17 +472,10 @@ function UsersSection({ users }: { users: AdminUserAccount[] }) {
     if (participationFilter === 'NoRegistrations' && registered) return false;
     return `${user.name} ${user.id} ${user.email} ${user.department}`.toLowerCase().includes(query.toLowerCase());
   });
-  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  // Any filter change can leave the current page out of range.
-  const safePage = Math.min(page, pageCount - 1);
-  const visible = filtered.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
-
-  const openCreate = () => { setEditing(null); setForm(emptyUserForm); setError(''); };
   const openEdit = (user: AdminUserAccount) => { setEditing(user); setForm({ id: user.id, name: user.name, username: user.username, email: user.email, contact: user.contact, role: user.role, department: user.department, password: '' }); setError(''); };
   const save = async () => {
     try {
-      if (editing) await updateUser(editing.id, { name: form.name, username: form.username, email: form.email, contact: form.contact, role: form.role, department: form.department, ...(form.password ? { passwordHash: form.password } : {}) });
-      else await addUser({ id: form.id, username: form.username, name: form.name, email: form.email, contact: form.contact, role: form.role, department: form.department, passwordHash: form.password });
+      if (editing) await updateUser(editing.id, { name: form.name, username: form.username, email: form.email, contact: form.contact, role: form.role, department: form.department });
       setEditing(undefined);
     } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to save account.'); }
   };
@@ -567,17 +499,57 @@ function UsersSection({ users }: { users: AdminUserAccount[] }) {
       setSetupBusyId(null);
     }
   };
-  return <section className="space-y-5"><div className="flex flex-col justify-between gap-4 md:flex-row md:items-end"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">RBAC · Identity directory</p><h1 className="mt-2 text-3xl font-black text-[#10203B]">User management</h1><p className="mt-1 text-sm text-[#64748B]">Create, update, and assign Student, Faculty, or Admin access. Account creation and event registration are tracked separately.</p></div><Button onClick={openCreate}><Plus size={17} /> Add account</Button></div>
+  const userActions = (user: AdminUserAccount, compact = false) => {
+    const buttonClass = compact
+      ? 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-[#E2E3DF] px-3 py-2 text-xs font-semibold text-[#475569] hover:bg-[#FFF1E6] hover:text-[#C2410C] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F97316] 2xl:min-w-11 2xl:border-0 2xl:px-2'
+      : 'inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg p-2 text-[#64748B] hover:bg-[#FFF1E6] hover:text-[#C2410C] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F97316]';
+    return <div className={`flex flex-wrap gap-2 ${compact ? '2xl:justify-end 2xl:gap-1' : 'justify-end'}`}>
+      <button type="button" title="View event registrations" aria-label="View event registrations" onClick={() => setDetailAccountId(user.id)} className={buttonClass}><CalendarDays size={16} />{compact && <span className="2xl:hidden">Registrations</span>}</button>
+      {user.status !== 'Archived' && <>
+        <button type="button" title="Edit account" aria-label="Edit account" onClick={() => openEdit(user)} className={buttonClass}><Edit3 size={16} />{compact && <span className="2xl:hidden">Edit</span>}</button>
+        {user.hasApplicationPassword === false && user.approvalStatus === 'approved' && user.status === 'Active' && <button type="button" title="Send application password setup link" aria-label="Send application password setup link" onClick={() => void resendSetup(user)} disabled={setupBusyId === user.id} className={`${buttonClass} disabled:opacity-50`}><KeyRound size={16} />{compact && <span className="2xl:hidden">Send setup link</span>}</button>}
+        <button type="button" title="Archive account" aria-label="Archive account" onClick={() => remove(user)} className={`${buttonClass} hover:bg-rose-400/10 hover:text-rose-600`}><Archive size={16} />{compact && <span className="2xl:hidden">Archive</span>}</button>
+      </>}
+      {user.status === 'Archived' && <button type="button" title="Restore archived account" aria-label="Restore archived account" onClick={() => void restoreArchived(user)} className={`${buttonClass} text-emerald-600 hover:bg-emerald-400/10`}><UserCheck size={16} />{compact && <span className="2xl:hidden">Restore</span>}</button>}
+    </div>;
+  };
+  return <section className="space-y-5"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">RBAC · Identity directory</p><h1 className="mt-2 text-3xl font-black text-[#10203B]">User management</h1><p className="mt-1 text-sm text-[#64748B]">Create, update, and assign Student, Faculty, or Admin access. Account creation and event registration are tracked separately.</p></div>
     {notice && <p role="status" className="rounded-2xl border border-emerald-400/40 bg-emerald-400/10 p-4 text-sm text-emerald-900">{notice}</p>}
     {error && <p role="alert" className="rounded-2xl border border-rose-400/40 bg-rose-400/10 p-4 text-sm text-rose-900">{error}</p>}
     <div className="flex flex-col gap-3 lg:flex-row">
-      <div className="relative flex-1"><Search size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#94A3B8]" /><input className={inputClass + ' pl-10'} value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} placeholder="Search name, ID, email, or department" /></div>
-      <select aria-label="Filter by role" className={inputClass + ' lg:w-40'} value={filter} onChange={event => { setFilter(event.target.value as typeof filter); setPage(0); }}><option>All</option><option>Student</option><option>Faculty</option><option>Admin</option></select>
-      <select aria-label="Filter by account status" className={inputClass + ' lg:w-44'} value={statusFilter} onChange={event => { setStatusFilter(event.target.value as typeof statusFilter); setPage(0); }}><option value="All">All statuses</option><option>Active</option><option>Inactive</option><option>Archived</option></select>
-      <select aria-label="Filter by event participation" className={inputClass + ' lg:w-52'} value={participationFilter} onChange={event => { setParticipationFilter(event.target.value as typeof participationFilter); setPage(0); }}><option value="All">All event activity</option><option value="Registered">Registered for events</option><option value="NoRegistrations">No event registrations</option></select>
+      <div className="relative min-w-0 flex-1"><Search size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#94A3B8]" /><input aria-label="Search users" className={inputClass + ' pl-10'} value={query} onChange={event => setQuery(event.target.value)} placeholder="Search name, ID, email, or department" /></div>
+      <select aria-label="Filter by role" className={inputClass + ' lg:w-40'} value={filter} onChange={event => setFilter(event.target.value as typeof filter)}><option>All</option><option>Student</option><option>Faculty</option><option>Admin</option></select>
+      <select aria-label="Filter by account status" className={inputClass + ' lg:w-44'} value={statusFilter} onChange={event => setStatusFilter(event.target.value as typeof statusFilter)}><option value="All">All statuses</option><option>Active</option><option>Inactive</option><option>Archived</option></select>
+      <select aria-label="Filter by event participation" className={inputClass + ' lg:w-52'} value={participationFilter} onChange={event => setParticipationFilter(event.target.value as typeof participationFilter)}><option value="All">All event activity</option><option value="Registered">Registered for events</option><option value="NoRegistrations">No event registrations</option></select>
     </div>
-    <div className="overflow-x-auto rounded-2xl border border-[#E2E3DF]"><table className="w-full min-w-[1240px] text-left text-sm"><thead className="border-b border border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B]"><tr><th className="px-5 py-4">Account</th><th className="px-5 py-4">Email</th><th className="px-5 py-4">Role</th><th className="px-5 py-4">Department / course</th><th className="px-5 py-4">Registered on</th><th className="px-5 py-4">Account status</th><th className="px-5 py-4">Event registration</th><th className="px-5 py-4 text-right">Actions</th></tr></thead><tbody className="divide-y divide-white/[0.06]">{visible.map(user => <tr key={user.id} className="hover:bg-[#FAF9F5]"><td className="px-5 py-4"><div className="flex items-center gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#FFF1E6] text-xs font-bold text-[#C2410C]">{initials(user.name)}</span><div><p className="font-semibold text-[#10203B]">{user.name}</p><p className="text-xs text-[#64748B]">{user.id} · @{user.username}</p></div></div></td><td className="px-5 py-4 text-xs break-all text-[#10203B]/55">{user.email || user.contact || '-'}</td><td className="px-5 py-4"><StatusBadge status="info">{user.role}</StatusBadge></td><td className="px-5 py-4 text-[#10203B]/65">{user.department || '-'}</td><td className="px-5 py-4 text-xs text-[#64748B]">{new Date(user.createdAt).toLocaleDateString()}</td><td className="px-5 py-4"><div className="flex flex-col items-start gap-1.5"><StatusBadge status={user.status === 'Active' ? 'success' : user.status === 'Archived' ? 'info' : 'error'}>{user.status}</StatusBadge></div></td><td className="px-5 py-4"><button type="button" onClick={() => setDetailAccountId(user.id)} className="text-left text-xs font-semibold text-[#C2410C] underline-offset-4 hover:underline">{eventParticipationLabel(user)}</button></td><td className="px-5 py-4"><div className="flex justify-end gap-1"><button type="button" title="View event registrations" onClick={() => setDetailAccountId(user.id)} className="rounded-lg p-2 text-[#64748B] hover:bg-[#FFF1E6] hover:text-[#C2410C]"><CalendarDays size={16} /></button>{user.status !== 'Archived' && <><button type="button" title="Edit account" onClick={() => openEdit(user)} className="rounded-lg p-2 text-[#64748B] hover:bg-[#FFF1E6] hover:text-[#C2410C]"><Edit3 size={16} /></button>{user.hasApplicationPassword === false && user.approvalStatus === 'approved' && user.status === 'Active' && <button type="button" title="Send application password setup link" onClick={() => void resendSetup(user)} disabled={setupBusyId === user.id} className="rounded-lg p-2 text-[#64748B] hover:bg-[#FFF1E6] hover:text-[#C2410C] disabled:opacity-50"><KeyRound size={16} /></button>}<button type="button" title="Archive account" onClick={() => remove(user)} className="rounded-lg p-2 text-[#64748B] hover:bg-rose-400/10 hover:text-rose-600"><Archive size={16} /></button></>}{user.status === 'Archived' && <button type="button" title="Restore archived account" onClick={() => void restoreArchived(user)} className="rounded-lg p-2 text-emerald-600 hover:bg-emerald-400/10"><UserCheck size={16} /></button>}</div></td></tr>)}</tbody></table>{visible.length === 0 && <div className="p-8"><EmptyState message="No accounts match the current filters." /></div>}</div>
-    {pageCount > 1 && <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[#64748B]"><span>Showing {visible.length} of {filtered.length} accounts \u00b7 page {safePage + 1} of {pageCount}</span><div className="flex gap-2"><Button variant="glass" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>Previous</Button><Button variant="glass" disabled={safePage >= pageCount - 1} onClick={() => setPage(safePage + 1)}>Next</Button></div></div>}
+    <p role="status" aria-live="polite" data-testid="user-results-count" className="text-xs text-[#64748B]">Showing {filtered.length} of {users.length} accounts</p>
+    <div data-testid="user-account-list" className="rounded-2xl border border-[#E2E3DF] bg-white">
+      {filtered.length === 0
+        ? <div className="p-4 sm:p-8"><EmptyState message="No accounts match the current filters." /></div>
+        : <table role="table" aria-label="User accounts" className="block w-full table-fixed text-left text-sm 2xl:table">
+          <thead role="rowgroup" className="hidden border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B] 2xl:table-header-group">
+            <tr role="row">
+              <th role="columnheader" className="w-[19%] px-3 py-4">Account</th><th role="columnheader" className="w-[18%] px-3 py-4">Email</th><th role="columnheader" className="w-[8%] px-3 py-4">Role</th><th role="columnheader" className="w-[12%] px-3 py-4">Department / course</th><th role="columnheader" className="w-[10%] px-3 py-4">Registered on</th><th role="columnheader" className="w-[9%] px-3 py-4">Account status</th><th role="columnheader" className="w-[14%] px-3 py-4">Event registration</th><th role="columnheader" className="w-[10%] px-3 py-4 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup" className="block divide-y divide-[#E2E3DF] 2xl:table-row-group">
+            {filtered.map(user => (
+              <tr role="row" key={user.id} data-testid="user-account-row" className="mb-3 grid grid-cols-1 gap-3 rounded-xl border border-[#E2E3DF] bg-white p-4 last:mb-0 sm:grid-cols-2 2xl:mb-0 2xl:table-row 2xl:rounded-none 2xl:border-0 2xl:p-0">
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4">
+                  <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Account</span><div className="flex min-w-0 items-center gap-3"><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#FFF1E6] text-xs font-bold text-[#C2410C]">{initials(user.name)}</span><div className="min-w-0"><p className="break-words font-semibold text-[#10203B]">{user.name}</p><p className="break-all text-xs text-[#64748B]">{user.id} · @{user.username}</p></div></div>
+                </td>
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Email</span><span className="min-w-0 break-all text-xs text-[#10203B]/70">{user.email || user.contact || '-'}</span></td>
+                <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Role</span><StatusBadge status="info">{user.role}</StatusBadge></td>
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Department / course</span><span className="break-words text-[#10203B]/75">{user.department || '-'}</span></td>
+                <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Registered on</span><span className="text-xs text-[#64748B]">{new Date(user.createdAt).toLocaleDateString()}</span></td>
+                <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Account status</span><StatusBadge status={user.status === 'Active' ? 'success' : user.status === 'Archived' ? 'info' : 'error'}>{user.status}</StatusBadge></td>
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Event registration</span><button type="button" onClick={() => setDetailAccountId(user.id)} className="min-h-11 min-w-0 break-words text-left text-xs font-semibold text-[#C2410C] underline-offset-4 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F97316]">{eventParticipationLabel(user)}</button></td>
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Actions</span>{userActions(user, true)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>}
+    </div>
     {detailAccountId && <UserRegistrationDetails accountId={detailAccountId} onClose={() => setDetailAccountId(null)} />}
     {editing !== undefined && <UserEditor form={form} editingId={editing?.id} setForm={setForm} onSubmit={save} onClose={() => setEditing(undefined)} error={error} />}
   </section>;
@@ -640,6 +612,7 @@ function SignupRequestsSection() {
         accountId: form.accountId.trim(),
         department: form.department,
         role: form.role,
+        revision: request.revision,
       });
       // Only 'sent' means the SMTP provider accepted the message. Report any
       // other outcome honestly so nobody assumes an email went out.
@@ -661,7 +634,7 @@ function SignupRequestsSection() {
     setNotice('');
     setBusyId(request.id);
     try {
-      await eventApi.rejectSignupRequest(request.id);
+      await eventApi.rejectSignupRequest(request.id, request.revision);
       setNotice(`Request from ${request.googleEmail} rejected. No account was created.`);
       await load(status);
     } catch (caught) {
@@ -687,15 +660,17 @@ function SignupRequestsSection() {
 
   return (
     <section className="space-y-5" data-testid="signup-requests-panel">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <div className="flex min-w-0 flex-col justify-between gap-3 lg:flex-row lg:items-center">
+        <div className="min-w-0">
           <h2 className="font-bold text-[#10203B]">Signup requests</h2>
-          <p className="text-xs text-[#64748B]">Applicants submit only their email or verified Google identity. Approval assigns the account ID, department and role; manual applicants verify email first.</p>
+          <p className="break-words text-xs leading-5 text-[#64748B]">Applicants submit only their email or verified Google identity. Approval assigns the account ID, department and role; manual applicants verify email first.</p>
         </div>
-        <div className="flex gap-1 rounded-xl border border-[#E2E3DF] bg-[#FAF9F5] p-1">
-          {(['pending', 'approved', 'rejected'] as const).map(item => (
-            <button key={item} type="button" onClick={() => setStatus(item)} className={`shrink-0 rounded-lg px-3 py-2 text-xs font-semibold capitalize transition ${status === item ? 'bg-[#FFF1E6] text-[#C2410C]' : 'text-[#64748B] hover:bg-[#FAF9F5] hover:text-[#10203B]'}`}>{item}</button>
-          ))}
+        <div className="signup-status-tabs-container w-full rounded-xl border border-[#E2E3DF] bg-[#FAF9F5] p-1 lg:w-60 lg:flex-none">
+          <div className="signup-status-tabs">
+            {(['pending', 'approved', 'rejected'] as const).map(item => (
+              <button key={item} type="button" onClick={() => setStatus(item)} aria-pressed={status === item} className={`min-h-11 w-full min-w-0 whitespace-nowrap rounded-lg px-2 py-2 text-center text-xs font-semibold capitalize leading-tight transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F97316] ${status === item ? 'bg-[#FFF1E6] text-[#C2410C]' : 'text-[#64748B] hover:bg-[#FAF9F5] hover:text-[#10203B]'}`}>{item}</button>
+            ))}
+          </div>
         </div>
       </div>
       {error && <p role="alert" data-testid="signup-error" className="rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-sm text-rose-200">{error}</p>}
@@ -705,51 +680,57 @@ function SignupRequestsSection() {
         : requests.length === 0
           ? <EmptyState message={`No ${status} signup requests.`} />
           : (
-            <div className="overflow-x-auto rounded-2xl border border-[#E2E3DF]">
-              <table className="w-full min-w-[980px] text-left text-sm">
-                <thead className="border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B]">
-                  <tr>
-                    <th className="px-5 py-4">Applicant</th>
-                    <th className="px-5 py-4">Requested</th>
-                    <th className="px-5 py-4">Inferred role</th>
-                    {status === 'pending' && <th className="px-5 py-4">Assign account</th>}
-                    <th className="px-5 py-4 text-right">{status === 'pending' ? 'Actions' : 'Outcome'}</th>
+            <div data-testid="signup-request-list" className="rounded-2xl border border-[#E2E3DF] bg-white">
+              <table role="table" aria-label="Signup requests" className="block w-full table-fixed text-left text-sm 2xl:table">
+                <thead role="rowgroup" className="hidden border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B] 2xl:table-header-group">
+                  <tr role="row">
+                    <th role="columnheader" className="w-[28%] px-5 py-4">Applicant</th>
+                    <th role="columnheader" className="w-[18%] px-5 py-4">Requested</th>
+                    <th role="columnheader" className="w-[14%] px-5 py-4">Inferred role</th>
+                    {status === 'pending' && <th role="columnheader" className="w-[25%] px-5 py-4">Assign account</th>}
+                    <th role="columnheader" className="w-[15%] px-5 py-4 text-right">{status === 'pending' ? 'Actions' : 'Outcome'}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/[0.06]">
+                <tbody role="rowgroup" className="block divide-y divide-[#E2E3DF] 2xl:table-row-group">
                   {requests.map(request => (
-                    <tr key={request.id} className="align-top hover:bg-[#FAF9F5]" data-testid="signup-request-row">
-                      <td className="px-5 py-4">
-                        <p className="font-semibold text-[#10203B]">{request.name || (request.provider === 'email' ? 'Email applicant' : 'Google applicant')}</p>
-                        <p className="text-xs text-[#64748B]">{request.googleEmail}</p>
-                        <p className="text-xs capitalize text-[#94A3B8]">{request.emailVerified ? `${request.provider} verified` : 'Email not verified'}</p>
-                        {request.accountId && <p className="text-xs text-[#64748B]">{request.status === 'pending' ? 'Verified account ID suggestion:' : 'Assigned account ID:'} {request.accountId}</p>}
+                    <tr role="row" key={request.id} className="mb-3 grid grid-cols-1 gap-3 rounded-xl border border-[#E2E3DF] bg-white p-4 last:mb-0 sm:grid-cols-2 2xl:mb-0 2xl:table-row 2xl:rounded-none 2xl:border-0 2xl:p-0 hover:bg-[#FAF9F5]" data-testid="signup-request-row">
+                      <td role="cell" className="grid min-w-0 grid-cols-[6rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-5 2xl:py-4">
+                        <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Applicant</span>
+                        <div className="min-w-0">
+                          <p className="break-words font-semibold text-[#10203B]">{request.name || (request.provider === 'email' ? 'Email applicant' : 'Google applicant')}</p>
+                          <p className="break-all text-xs text-[#64748B]">{request.googleEmail}</p>
+                          <p className="text-xs capitalize text-[#94A3B8]">{request.emailVerified ? `${request.provider} verified` : 'Email not verified'}</p>
+                          {request.accountId && <p className="break-words text-xs text-[#64748B]">{request.status === 'pending' ? 'Verified account ID suggestion:' : 'Assigned account ID:'} {request.accountId}</p>}
+                        </div>
                       </td>
-                      <td className="px-5 py-4 text-xs text-[#64748B]">{request.createdAt ? new Date(request.createdAt).toLocaleString() : '—'}</td>
-                      <td className="px-5 py-4">
+                      <td role="cell" className="grid grid-cols-[6rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-5 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Requested</span><span className="text-xs text-[#64748B]">{request.createdAt ? new Date(request.createdAt).toLocaleString() : '—'}</span></td>
+                      <td role="cell" className="grid grid-cols-[6rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-5 2xl:py-4">
+                        <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Inferred role</span>
                         {request.pendingRole
                           ? <StatusBadge status="info">{request.pendingRole === 'student' ? 'Student' : 'Faculty'}</StatusBadge>
                           : <span className="text-xs text-[#94A3B8]">Not inferred — assign one</span>}
                       </td>
                       {status === 'pending' && (
-                        <td className="px-5 py-4">
-                          <div className="grid gap-3 sm:w-96">
+                        <td role="cell" className="grid min-w-0 grid-cols-[6rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-5 2xl:py-4">
+                          <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Assign account</span>
+                          <div className="grid min-w-0 w-full gap-3 2xl:max-w-96">
                             <label><span className={labelClass}>Account ID</span><input className={inputClass} value={formFor(request).accountId} onChange={event => setFormFor(request, { accountId: event.target.value })} placeholder="e.g. 2401117404" data-testid="signup-account-id" /></label>
                             <label><span className={labelClass}>Department / course</span><select className={inputClass} value={formFor(request).department} onChange={event => setFormFor(request, { department: event.target.value })} data-testid="signup-department"><option value="" disabled>Select department or program</option>{DEPARTMENTS.map(option => <option key={option} value={option}>{option}</option>)}</select></label>
                             <label><span className={labelClass}>Role</span><select className={inputClass} value={formFor(request).role} onChange={event => setFormFor(request, { role: event.target.value })} data-testid="signup-role"><option value="" disabled>Assign a role</option><option>Student</option><option>Faculty</option></select></label>
                           </div>
                         </td>
                       )}
-                      <td className="px-5 py-4 text-right">
+                      <td role="cell" className="grid min-w-0 grid-cols-[6rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-5 2xl:py-4 2xl:text-right">
+                        <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">{status === 'pending' ? 'Actions' : 'Outcome'}</span>
                         {status === 'pending'
                           ? (
-                            <div className="flex justify-end gap-2">
-                              <Button variant="glass" onClick={() => void reject(request)} disabled={busyId === request.id} data-testid="signup-reject">Reject</Button>
-                              <Button onClick={() => void approve(request)} disabled={busyId === request.id} data-testid="signup-approve">Approve</Button>
+                            <div className="grid grid-cols-2 gap-2 2xl:flex 2xl:justify-end">
+                              <Button variant="glass" className="min-h-11 justify-center" onClick={() => void reject(request)} disabled={busyId === request.id} data-testid="signup-reject">Reject</Button>
+                              <Button className="min-h-11 justify-center" onClick={() => void approve(request)} disabled={busyId === request.id} data-testid="signup-approve">Approve</Button>
                             </div>
                           )
                           : status === 'approved'
-                            ? <div className="space-y-2"><StatusBadge status="success">approved</StatusBadge><Button variant="glass" onClick={() => void resendSetup(request)} disabled={busyId === request.id}>Resend password setup link</Button></div>
+                            ? <div className="flex min-w-0 flex-col items-start gap-2"><StatusBadge status="success">approved</StatusBadge><Button variant="glass" className="min-h-11 whitespace-normal text-left" onClick={() => void resendSetup(request)} disabled={busyId === request.id}>Resend password setup link</Button></div>
                             : <StatusBadge status="error">rejected</StatusBadge>}
                       </td>
                     </tr>
@@ -786,7 +767,7 @@ function ArchiveSection() {
   const restore = async (event: AdminEvent) => {
     if (!window.confirm(`Restore ${event.name}? It will become visible to students and faculty again.`)) return;
     try {
-      const saved = await eventApi.restoreAdminEvent(event.id);
+      const saved = await eventApi.restoreAdminEvent(event.id, event.revision);
       setArchivedEvents(current => current.filter(item => item.id !== saved.id));
       await refreshAdminState();
     } catch (caught) {
@@ -855,7 +836,9 @@ function EventsSection() {
   const [venues, setVenues] = useState<SavedVenue[]>([]);
   const [venueSelectedId, setVenueSelectedId] = useState('');
   const [venueError, setVenueError] = useState('');
+  const [venueDeleteMessage, setVenueDeleteMessage] = useState('');
   const [addingVenue, setAddingVenue] = useState(false);
+  const [deletingVenue, setDeletingVenue] = useState(false);
   const [mapPickerEnabled, setMapPickerEnabled] = useState(false);
   // Separate from `error`: the event itself saved fine, so this must not read as
   // a failed save.
@@ -890,17 +873,18 @@ function EventsSection() {
     .sort((a, b) => b.date.localeCompare(a.date));
 
 
-  const openCreate = () => { setEditing(null); setForm({ ...emptyEventForm, id: crypto.randomUUID() }); setError(''); setCalendarNotice(null); setVenueSelectedId(''); setVenueError(''); };
+  const openCreate = () => { setEditing(null); setForm({ ...emptyEventForm, id: crypto.randomUUID() }); setError(''); setCalendarNotice(null); setVenueSelectedId(''); setVenueError(''); setVenueDeleteMessage(''); };
   const openEdit = (event: AdminEvent) => {
     setEditing(event);
     setVenueSelectedId('');
     setVenueError('');
+    setVenueDeleteMessage('');
     setForm({ id: event.id, name: event.name, description: event.description, date: event.date, start: event.start, end: event.end, venue: event.venue, organizer: event.organizer, audience: event.audience, department: event.department, method: event.method, cutoff: event.cutoff, status: event.status,
       // BOTH FLAGS ARE REPOPULATED, so create -> save -> reopen shows what was
       // actually stored. The deadline arrives as an ISO instant and is trimmed to
       // the `datetime-local` shape the input expects.
       registrationRequired: event.registrationRequired,
-      registrationDeadline: event.registrationDeadline ? event.registrationDeadline.slice(0, 16) : '',
+      registrationDeadline: event.registrationDeadline ? isoToEventDateTimeInput(event.registrationDeadline) : '',
       requiredForAttendance: event.requiredForAttendance, requiredAttendanceMinutes: event.requiredAttendanceMinutes === null || event.requiredAttendanceMinutes === undefined ? '' : String(event.requiredAttendanceMinutes),
       // The venue geofence MUST be repopulated when editing a saved event.
       //
@@ -928,6 +912,7 @@ function EventsSection() {
       venueRadiusMeters: event.venueRadiusMeters,
       geofenceType: event.geofenceType || 'circle',
       geofencePolygon: event.geofencePolygon || [],
+      requiresFreshVenueLocation: false,
     });
     setError('');
     setCalendarNotice(null);
@@ -971,10 +956,31 @@ function EventsSection() {
       });
       setVenues(current => [...current.filter(venue => venue.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name)));
       setVenueSelectedId(saved.id);
+      setVenueError('');
+      setVenueDeleteMessage('');
+      if (!editing) {
+        setForm(current => ({ ...current, ...savedVenueSelection(saved.name) }));
+      }
     } catch (caught) {
       setVenueError(caught instanceof Error ? caught.message : 'The venue could not be saved.');
     } finally {
       setAddingVenue(false);
+    }
+  };
+  const deleteSavedVenue = async (venue: SavedVenue) => {
+    if (!window.confirm(`Delete saved venue "${venue.name}"? Existing events and attendance will not be changed.`)) return;
+    setDeletingVenue(true);
+    setVenueError('');
+    setVenueDeleteMessage('');
+    try {
+      await eventApi.deleteSavedVenue(venue.id, venue.revision);
+      setVenues(current => current.filter(item => item.id !== venue.id));
+      setVenueSelectedId(current => current === venue.id ? '' : current);
+      setVenueDeleteMessage(`Saved venue "${venue.name}" was deleted. Existing events and attendance were not changed.`);
+    } catch (caught) {
+      setVenueError(caught instanceof Error ? `Saved venue "${venue.name}" could not be deleted: ${caught.message}` : `Saved venue "${venue.name}" could not be deleted.`);
+    } finally {
+      setDeletingVenue(false);
     }
   };
   const requestFromForm = (value: EventForm): AdminEventRequest => ({
@@ -1001,7 +1007,7 @@ function EventsSection() {
     // which is sent as null so the server stores a genuinely absent deadline
     // rather than an invalid one.
     registrationRequired: value.registrationRequired,
-    registrationDeadline: value.registrationDeadline.trim() === '' ? null : new Date(value.registrationDeadline).toISOString(),
+    registrationDeadline: eventDateTimeInputToIso(value.registrationDeadline),
     requiredForAttendance: value.requiredForAttendance,
     // GST006: an empty box means "not configured" and is sent as null, which is
     // how an existing event stays unconfigured. A value is validated by the
@@ -1018,6 +1024,26 @@ function EventsSection() {
   const saveInFlight = useRef(false);
   const save = async () => {
     if (saving || saveInFlight.current) return;
+    if (!editing && form.date < todayInManila()) {
+      setError('Choose today or a future date for a new event.');
+      return;
+    }
+    if (!editing && form.registrationRequired && form.registrationDeadline
+      && form.registrationDeadline < isoToEventDateTimeInput(new Date().toISOString())) {
+      setError('Choose a registration deadline that is now or in the future, or leave it blank.');
+      return;
+    }
+    if (!editing && form.requiresFreshVenueLocation && !hasCompleteFreshVenueLocation(form)) {
+      setError('Set a fresh venue location and check-in radius before scheduling this event. Saved venue coordinates are not reused.');
+      return;
+    }
+    if (form.status !== 'Cancelled') {
+      const duplicate = findActiveEventNameDuplicate(form.name, serverEvents, editing?.id);
+      if (duplicate) {
+        setError(`An upcoming or ongoing event named "${duplicate.name.trim()}" already exists.`);
+        return;
+      }
+    }
     saveInFlight.current = true;
     setSaving(true);
     setError('');
@@ -1025,6 +1051,7 @@ function EventsSection() {
     setCalendarNotice(null);
     try {
       const request = requestFromForm(form);
+      if (editing) request.revision = editing.revision;
       const saved = editing
         ? await eventApi.updateAdminEvent(editing.id, request)
         : await eventApi.createAdminEvent(request);
@@ -1065,7 +1092,7 @@ function EventsSection() {
   const archive = async (event: AdminEvent) => {
     if (!window.confirm(`Archive ${event.name}? It will be hidden from students and faculty, but its attendance records and registrations remain available.`)) return;
     try {
-      const saved = await eventApi.archiveAdminEvent(event.id);
+      const saved = await eventApi.archiveAdminEvent(event.id, event.revision);
       setServerEvents(current => current.map(item => item.id === saved.id ? saved : item));
       await refreshAdminState();
     } catch (caught) {
@@ -1094,11 +1121,11 @@ function EventsSection() {
     setRegistrantsError('');
   };
 
-  return <section className="space-y-5"><div className="flex flex-col justify-between gap-4 md:flex-row md:items-end"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Scheduling · Approval · Cancellation</p><h1 className="mt-2 text-3xl font-black text-[#10203B]">Event management</h1><p className="mt-1 text-sm text-[#64748B]">Create events, review Student and Faculty submissions, and keep attendance tracking visible.</p></div><Button onClick={openCreate}><Plus size={17} /> Create event</Button></div>
+  return <section className="space-y-5"><div className="flex flex-col justify-between gap-4 md:flex-row md:items-end"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Scheduling · Approval · Cancellation</p><h1 className="mt-2 text-3xl font-black text-[#10203B]">Event management</h1><p className="mt-1 text-sm text-[#64748B]">Create events, review Student and Faculty events, and keep attendance tracking visible.</p></div><Button onClick={openCreate}><Plus size={17} /> Create event</Button></div>
     {error && !editing && <p role="alert" className="rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-sm text-rose-200">{error}</p>}
     {qrNotice && <p role="status" data-testid="qr-issuance-notice" className="rounded-xl border border-amber-300/40 bg-amber-300/10 p-3 text-sm text-amber-100">{qrNotice}</p>}
     {calendarNotice && <p role="alert" data-testid="calendar-sync-notice" className="rounded-xl border border-amber-300/40 bg-amber-300/10 p-3 text-sm text-amber-100">{calendarNotice.reason}{calendarNotice.authorizationUrl && <> <a className="underline" href={calendarNotice.authorizationUrl}>Connect Google Calendar</a>.</>}</p>}
-    <div className="flex flex-wrap gap-2"><button type="button" onClick={() => setFilter('All')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'All' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>All events</button><button type="button" onClick={() => setFilter('Student organization')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'Student organization' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>Student submissions</button><button type="button" onClick={() => setFilter('Faculty')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'Faculty' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>Faculty submissions</button></div>
+    <div className="flex flex-wrap gap-2"><button type="button" onClick={() => setFilter('All')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'All' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>All events</button><button type="button" onClick={() => setFilter('Student organization')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'Student organization' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>Student events</button><button type="button" onClick={() => setFilter('Faculty')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'Faculty' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>Faculty events</button></div>
     <div className="grid gap-4 lg:grid-cols-2">{visible.map(event => <article key={event.id} className={panelClass + ' p-5'}><div className="flex items-start justify-between gap-4"><div><div className="flex flex-wrap items-center gap-2"><span className="text-[10px] font-bold uppercase tracking-[0.15em] text-[#94A3B8]">{event.id}</span><StatusBadge status={statusTone(event.status)}>{event.status}</StatusBadge></div><h2 className="mt-2 text-lg font-bold text-[#10203B]">{event.name}</h2><p className="mt-1 text-sm leading-6 text-[#10203B]/50">{event.description}</p></div><span className="rounded-xl bg-[#FFF1E6] p-2.5 text-[#C2410C]"><CalendarDays size={19} /></span></div><div className="mt-5 grid grid-cols-2 gap-3 text-sm"><div><p className="text-xs text-[#94A3B8]">Date & time</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.date} · {event.start}–{event.end}</p></div><div><p className="text-xs text-[#94A3B8]">Venue</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.venue}</p></div><div><p className="text-xs text-[#94A3B8]">Attendance</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.method} · {event.identifierRange}</p></div><div><p className="text-xs text-[#94A3B8]">Late cut-off</p><p className="mt-1 font-semibold text-amber-200">{event.cutoff}</p></div></div><div className="mt-5 flex flex-wrap justify-end gap-2 border-t border-[#E2E3DF] pt-4"><Button variant="glass" className="px-3 py-2 text-xs" onClick={() => openEdit(event)}><Edit3 size={14} /> Edit</Button>{event.status !== 'Cancelled' && event.status !== 'Completed' && <Button variant="glass" className="px-3 py-2 text-xs text-rose-200 hover:text-rose-100" onClick={() => cancel(event)}><X size={14} /> Cancel</Button>}{event.status !== 'Cancelled' && <Button variant="glass" className="px-3 py-2 text-xs text-emerald-200 hover:text-emerald-100" onClick={async () => { try { await eventApi.issueEventCertificates(event.id); } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to issue certificates.'); } }}><FileCheck size={14} /> Certificates</Button>}
 {event.status !== 'Cancelled' && <Button variant="glass" className="px-3 py-2 text-xs text-sky-200 hover:text-sky-100" onClick={() => openRegistrants(event)}><Users size={14} /> Registrants</Button>}
 {!event.archivedAt && event.status !== 'Cancelled' && <Button className="px-4 py-2 text-sm font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300" onClick={() => archive(event)}><Archive size={15} /> Archive</Button>}
@@ -1106,7 +1133,7 @@ function EventsSection() {
     {visible.length === 0 && <EmptyState message="No events match this submission filter." />}
 
 
-    {editing !== undefined && <EventEditor form={form} setForm={setForm} onSubmit={() => void save()} onClose={() => setEditing(undefined)} error={error} saving={saving} venues={venues} venueSelectedId={venueSelectedId} setVenueSelectedId={setVenueSelectedId} venueError={venueError} addingVenue={addingVenue} saveCurrentAsVenue={saveCurrentAsVenue} setVenueError={setVenueError} mapPickerEnabled={mapPickerEnabled} />}
+    {editing !== undefined && <EventEditor form={form} setForm={setForm} onSubmit={() => void save()} onClose={() => setEditing(undefined)} error={error} saving={saving} venues={venues} venueSelectedId={venueSelectedId} setVenueSelectedId={setVenueSelectedId} venueError={venueError} addingVenue={addingVenue} saveCurrentAsVenue={saveCurrentAsVenue} setVenueError={setVenueError} deletingVenue={deletingVenue} deleteVenueMessage={venueDeleteMessage} onDeleteVenue={venue => void deleteSavedVenue(venue)} mapPickerEnabled={mapPickerEnabled} isEditing={Boolean(editing)} />}
     {registrantsEvent && (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
         <div className="w-full max-w-3xl rounded-2xl bg-white p-6 shadow-xl">
@@ -1157,7 +1184,7 @@ function EventsSection() {
 }
 
 
-function AttendanceSection({ events, attendance, users }: { events: AdminEvent[]; attendance: AdminState['attendance']; users: AdminUserAccount[] }) {
+export function AttendanceSection({ events, attendance, users }: { events: AdminEvent[]; attendance: AdminState['attendance']; users: AdminUserAccount[] }) {
   const live = events.find(event => event.status === 'Ongoing') || events[0];
   const [eventId, setEventId] = useState(live?.id || events[0]?.id || '');
   const selected = events.find(event => event.id === eventId) || live;
@@ -1167,36 +1194,139 @@ function AttendanceSection({ events, attendance, users }: { events: AdminEvent[]
   const [personId, setPersonId] = useState('');
   const [status, setStatus] = useState<AttendanceStatus>('Present');
   const [error, setError] = useState('');
-  const visible = records.filter(record => `${record.name} ${record.personId} ${record.department}`.toLowerCase().includes(query.toLowerCase()));
+  const search = query.trim().toLowerCase();
+  const visible = records.filter(record => `${record.name} ${record.personId} ${record.department}`.toLowerCase().includes(search));
 
-  return <section className="space-y-5"><div className="flex flex-col justify-between gap-4 md:flex-row md:items-end"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Live monitoring · Manual correction</p><h1 className="mt-2 text-3xl font-black text-[#10203B]">Attendance management</h1><p className="mt-1 text-sm text-[#64748B]">Review individual records, add missing entries, correct disputes, and remove invalid records.</p></div><div className="flex flex-wrap gap-2"><select className={inputClass + ' sm:w-64'} value={eventId} onChange={event => setEventId(event.target.value)}>{events.map(event => <option key={event.id} value={event.id}>{event.name}</option>)}</select><Button onClick={() => { setAddOpen(true); setError(''); }}><Plus size={17} /> Add record</Button></div></div>
-    {selected && <div className="grid gap-4 sm:grid-cols-5"><Metric label="Checked in present" value={records.filter(record => record.status === 'Present').length} tone="green" icon={CheckCircle2} /><Metric label="Checked in late" value={records.filter(record => record.status === 'Late').length} tone="amber" icon={Activity} /><Metric label="Checked in absent" value={records.filter(record => record.status === 'Absent').length} tone="rose" icon={AlertCircle} />{/* GST008: the QUALIFIED count is a SEPARATE number from the check-in counts above. Counting `status` alone would report a Pending attendee as Present, because the scan records status the moment it happens. */}<Metric label="Qualified" value={records.filter(record => record.qualification === 'Present' || record.qualification === 'Late').length} tone="green" icon={ShieldCheck} /><Metric label="Pending duration" value={records.filter(record => record.qualification === 'Pending').length} tone="amber" icon={Clock} /></div>}
-    <div className="relative"><Search size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#94A3B8]" /><input className={inputClass + ' pl-10'} value={query} onChange={event => setQuery(event.target.value)} placeholder="Search attendee, ID, or department" /></div>
-    <div className="overflow-x-auto rounded-2xl border border-[#E2E3DF]"><table className="w-full min-w-[1500px] text-left text-sm" data-testid="attendance-table"><thead className="border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B]"><tr><th className="px-5 py-4">Attendee</th><th className="px-5 py-4">Role / department</th><th className="px-5 py-4">Status</th><th className="px-5 py-4">Recorded</th><th className="px-5 py-4">Verified in-zone</th><th className="px-5 py-4">Required</th><th className="px-5 py-4">Progress</th><th className="px-5 py-4">Location</th><th className="px-5 py-4">Last update</th><th className="px-5 py-4">Tracking</th><th className="px-5 py-4">Qualification</th><th className="px-5 py-4 text-right">Actions</th></tr></thead><tbody className="divide-y divide-white/[0.06]">{visible.map(record => <tr key={record.id}><td className="px-5 py-4"><p className="font-semibold text-[#10203B]">{record.name}</p><p className="text-xs text-[#64748B]">{record.personId}</p></td><td className="px-5 py-4 text-[#10203B]/60">{record.role} · {record.department}</td><td className="px-5 py-4"><StatusBadge status={statusTone(record.status)}>{record.status}</StatusBadge></td><td className="px-5 py-4 text-[#10203B]/50">{record.scannedAt ? new Date(record.scannedAt).toLocaleString() : 'Manual entry'} <span className="block text-[10px] text-[#10203B]/30">{record.source}</span></td>
-<td className="px-5 py-4 font-mono text-[#10203B]" data-testid="cell-verified">{verifiedLabel(record)}</td>
-<td className="px-5 py-4 text-[#10203B]/60" data-testid="cell-required">{requiredLabel(record)}</td>
-<td className="px-5 py-4 text-[#10203B]/60" data-testid="cell-progress">{progressLabel(record) ?? '--'}</td>
-<td className="px-5 py-4" data-testid="cell-location"><StatusBadge status={locationTone(record)}>{locationLabel(record)}</StatusBadge></td>
-<td className="px-5 py-4 text-[#10203B]/50" data-testid="cell-lastupdate">{record.lastLocationAt ? new Date(record.lastLocationAt).toLocaleString() : '--'}</td>
-<td className="px-5 py-4" data-testid="cell-tracking">{trackingLabel(record)}</td>
-<td className="px-5 py-4" data-testid="cell-qualification"><StatusBadge status={qualificationTone(record)}>{record.qualification ?? 'Not required'}</StatusBadge>{record.manualOverride && <span className="block text-[10px] text-[#10203B]/40">Administrator override</span>}{record.qualificationReason && <span className="block text-[10px] text-[#10203B]/50" data-testid="cell-reason">{record.qualificationReason}</span>}</td><td className="px-5 py-4"><div className="flex justify-end gap-1"><select aria-label={`Correct ${record.name}`} className="rounded-lg border border-[#E2E3DF] bg-[#11151d] px-2 py-1.5 text-xs text-[#10203B]" value={record.status} onChange={event => void correctAttendance(record.id, event.target.value as AttendanceStatus, 'Corrected by administrator').catch(caught => setError(caught instanceof Error ? caught.message : 'Unable to correct attendance.'))}><option>Present</option><option>Late</option><option>Absent</option></select><button type="button" title="Remove attendance record" onClick={() => { if (window.confirm(`Remove ${record.name}'s record?`)) void removeAttendance(record.id).catch(caught => setError(caught instanceof Error ? caught.message : 'Unable to remove attendance.')); }} className="rounded-lg p-2 text-[#64748B] hover:bg-rose-400/10 hover:text-rose-200"><Trash2 size={16} /></button></div></td></tr>)}</tbody></table>{visible.length === 0 && <div className="p-8"><EmptyState message="No attendance records match this event and search." /></div>}</div>
+  return <section className="space-y-5">
+    <div className="flex flex-col justify-between gap-4 xl:flex-row xl:items-end">
+      <div>
+        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Live monitoring · Manual correction</p>
+        <h1 className="mt-2 text-3xl font-black text-[#10203B]">Attendance management</h1>
+        <p className="mt-1 text-sm text-[#64748B]">Review individual records, add missing entries, correct disputes, and remove invalid records.</p>
+      </div>
+      <div className="grid gap-2 sm:flex sm:flex-wrap sm:items-end">
+        <label className="min-w-0 sm:w-64">
+          <span className={labelClass}>Event</span>
+          <select aria-label="Select event" className={inputClass} value={eventId} onChange={event => setEventId(event.target.value)}>
+            {events.map(event => <option key={event.id} value={event.id}>{event.name}</option>)}
+          </select>
+        </label>
+        <Button className="w-full sm:w-auto" disabled={!selected} onClick={() => { setAddOpen(true); setError(''); }}><Plus size={17} /> Add record</Button>
+      </div>
+    </div>
+    {selected && <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+      <Metric label="Checked in present" value={records.filter(record => record.status === 'Present').length} tone="green" icon={CheckCircle2} />
+      <Metric label="Checked in late" value={records.filter(record => record.status === 'Late').length} tone="amber" icon={Activity} />
+      <Metric label="Checked in absent" value={records.filter(record => record.status === 'Absent').length} tone="rose" icon={AlertCircle} />
+    </div>}
+    {selected && <p className="break-words rounded-xl border border-[#E2E3DF] bg-white px-4 py-3 text-sm font-semibold text-[#10203B]" data-testid="attendance-event-title">{selected.name}</p>}
+    <div className="relative">
+      <Search size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#94A3B8]" />
+      <input aria-label="Search attendance records" className={inputClass + ' pl-10'} value={query} onChange={event => setQuery(event.target.value)} placeholder="Search attendee, ID, or department" />
+    </div>
+    <p role="status" aria-live="polite" className="text-xs text-[#64748B]">Showing {visible.length} of {records.length} participants</p>
+    <div data-testid="attendance-list" className="rounded-2xl border border-[#E2E3DF] bg-white">
+      {visible.length === 0
+        ? <div className="p-4 sm:p-8"><EmptyState message="No attendance records match this event and search." /></div>
+        : <table role="table" aria-label="Attendance records" className="block w-full text-left text-sm 2xl:table" data-testid="attendance-table">
+          <thead role="rowgroup" className="hidden border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B] 2xl:table-header-group">
+            <tr role="row">
+              <th role="columnheader" className="w-[28%] px-3 py-4">Participant</th>
+              <th role="columnheader" className="w-[22%] px-3 py-4">Role / department</th>
+              <th role="columnheader" className="w-[14%] px-3 py-4">Status</th>
+              <th role="columnheader" className="w-[22%] px-3 py-4">Recorded</th>
+              <th role="columnheader" className="w-[14%] px-3 py-4 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup" className="block divide-y divide-[#E2E3DF] 2xl:table-row-group">
+            {visible.map(record => (
+              <tr role="row" key={record.id} data-testid="attendance-record" className="mb-3 grid grid-cols-1 gap-3 rounded-xl border border-[#E2E3DF] bg-white p-4 last:mb-0 sm:grid-cols-2 2xl:mb-0 2xl:table-row 2xl:rounded-none 2xl:border-0 2xl:p-0">
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4">
+                  <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Participant</span>
+                  <div className="min-w-0"><p className="break-words font-semibold text-[#10203B]">{record.name}</p><p className="break-all text-xs text-[#64748B]">{record.personId}</p></div>
+                </td>
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
+                  <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Role / department</span>
+                  <span className="break-words text-[#10203B]/75">{record.role} · {record.department || '-'}</span>
+                </td>
+                <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
+                  <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Status</span>
+                  <StatusBadge status={statusTone(record.status)}>{record.status}</StatusBadge>
+                </td>
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
+                  <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Recorded</span>
+                  <span className="min-w-0 break-words text-xs text-[#64748B]">
+                    {record.scannedAt ? new Date(record.scannedAt).toLocaleString() : 'Manual entry'}
+                    <span className="block text-[10px] text-[#64748B]/70">{record.source}</span>
+                  </span>
+                </td>
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4">
+                  <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Actions</span>
+                  <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center 2xl:justify-end">
+                    <select aria-label={`Correct ${record.name}`} className="min-h-11 w-full rounded-lg border border-[#E2E3DF] bg-white px-2 py-1.5 text-xs text-[#10203B] sm:w-auto 2xl:w-32" value={record.status} onChange={event => void correctAttendance(record.id, event.target.value as AttendanceStatus, 'Corrected by administrator').catch(caught => setError(caught instanceof Error ? caught.message : 'Unable to correct attendance.'))}>
+                      <option>Present</option><option>Late</option><option>Absent</option>
+                    </select>
+                    <button type="button" title="Remove attendance record" aria-label={`Remove ${record.name} attendance record`} onClick={() => { if (window.confirm(`Remove ${record.name}'s record?`)) void removeAttendance(record.id).catch(caught => setError(caught instanceof Error ? caught.message : 'Unable to remove attendance.')); }} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-[#E2E3DF] px-3 text-xs font-semibold text-[#64748B] hover:bg-rose-50 hover:text-rose-700 2xl:min-w-0 2xl:border-0 2xl:px-2">
+                      <Trash2 size={16} /><span className="2xl:hidden">Remove</span>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>}
+    </div>
     {addOpen && selected && <Modal title="Add attendance record" description={`Add a manual record to ${selected.name}.`} onClose={() => setAddOpen(false)}><div className="space-y-4"><label><span className={labelClass}>Account</span><select className={inputClass} value={personId} onChange={event => setPersonId(event.target.value)}><option value="">Select Student or Faculty</option>{users.filter(user => user.role !== 'Admin').map(user => <option key={user.id} value={user.id}>{user.name} · {user.id} · {user.role}</option>)}</select></label><label><span className={labelClass}>Status</span><select className={inputClass} value={status} onChange={event => setStatus(event.target.value as AttendanceStatus)}><option>Present</option><option>Late</option><option>Absent</option></select></label>{error && <p className="text-sm text-rose-200">{error}</p>}<div className="flex justify-end gap-3"><Button variant="glass" onClick={() => setAddOpen(false)}>Cancel</Button><Button onClick={async () => { const person = users.find(user => user.id === personId); if (!person) return setError('Select a valid account.'); try { await addAttendance({ eventId: selected.id, personId: person.id, name: person.name, role: person.role === 'Faculty' ? 'Faculty' : 'Student', department: person.department, status, source: 'Manual addition' }); setPersonId(''); setAddOpen(false); setError(''); } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to add attendance.'); } }}>Add record</Button></div></div></Modal>}
   </section>;
 }
 
 
-function ReportsSection({ state }: { state: AdminState }) {
+export function ReportsSection({ state, onNavigate }: { state: AdminState; onNavigate: (section: AdminSection) => void }) {
   const [eventId, setEventId] = useState('');
   const [department, setDepartment] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [role, setRole] = useState<'All' | 'Student' | 'Faculty'>('All');
-  const [preview, setPreview] = useState<{ url: string; blob: Blob; filename: string; title: string } | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'person' | 'event' | 'status'>('person');
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
+  const [preview, setPreview] = useState<{ url: string; blob: Blob; filename: string; title: string; reportType: 'student' | 'faculty' } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
+  const [driveStatus, setDriveStatus] = useState<{ enabled: boolean; connected: boolean } | null>(null);
+  const [driveSaving, setDriveSaving] = useState(false);
+  const [driveFeedback, setDriveFeedback] = useState('');
+  const [driveFeedbackError, setDriveFeedbackError] = useState(false);
   const departments = [...new Set(state.users.map(user => user.department).filter(Boolean))];
+  const eventNames = new Map(state.events.map(event => [event.id, event.name]));
   const rows = reportRows({ eventId: eventId || undefined, department: department || undefined, startDate: startDate || undefined, endDate: endDate || undefined, role: role === 'All' ? undefined : role }, state);
-  const counts = { present: rows.filter(row => row.status === 'Present').length, late: rows.filter(row => row.status === 'Late').length, absent: rows.filter(row => row.status === 'Absent').length };
+  const search = searchQuery.trim().toLowerCase();
+  const matchingRows = rows.filter(row => `${row.name} ${row.personId} ${row.department} ${eventNames.get(row.eventId) ?? row.eventId} ${row.status} ${row.role}`.toLowerCase().includes(search));
+  const rowSortValue = (row: typeof rows[number]) => {
+    if (sortBy === 'event') return eventNames.get(row.eventId) ?? row.eventId;
+    if (sortBy === 'status') return row.status;
+    return row.name;
+  };
+  const visibleRows = [...matchingRows].sort((left, right) => {
+    const leftValue = rowSortValue(left);
+    const rightValue = rowSortValue(right);
+    const comparison = typeof leftValue === 'number' && typeof rightValue === 'number'
+      ? leftValue - rightValue
+      : String(leftValue).localeCompare(String(rightValue), undefined, { sensitivity: 'base' });
+    return (sortDirection === 'asc' ? comparison : -comparison) || left.id.localeCompare(right.id);
+  });
+  const counts = {
+    present: visibleRows.filter(row => row.status === 'Present').length,
+    late: visibleRows.filter(row => row.status === 'Late').length,
+    absent: visibleRows.filter(row => row.status === 'Absent').length,
+  };
+  useEffect(() => {
+    let active = true;
+    eventApi.googleDriveStatus()
+      .then(status => { if (active) setDriveStatus(status); })
+      .catch(() => { if (active) setDriveStatus({ enabled: false, connected: false }); });
+    return () => { active = false; };
+  }, []);
   useEffect(() => () => {
     if (preview) URL.revokeObjectURL(preview.url);
   }, [preview]);
@@ -1204,6 +1334,7 @@ function ReportsSection({ state }: { state: AdminState }) {
     if (preview) URL.revokeObjectURL(preview.url);
     setPreview(null);
     setPreviewError('');
+    setDriveFeedback('');
   };
   const previewPdf = async (targetRole: 'Student' | 'Faculty') => {
     const targetRows = rows.filter(row => row.role === targetRole);
@@ -1214,30 +1345,152 @@ function ReportsSection({ state }: { state: AdminState }) {
     try {
       const blob = createAttendanceReportPdfBlob({ targetRole, eventId, rows: targetRows, counts: targetCounts });
       if (preview) URL.revokeObjectURL(preview.url);
-      setPreview({ url: URL.createObjectURL(blob), blob, filename, title: `${targetRole} Attendance Report` });
+      setPreview({ url: URL.createObjectURL(blob), blob, filename, title: `${targetRole} Attendance Report`, reportType: targetRole.toLowerCase() as 'student' | 'faculty' });
     } catch (caught) {
       setPreviewError(caught instanceof Error ? caught.message : 'The PDF preview could not be generated.');
     } finally {
       setPreviewLoading(false);
     }
   };
-  return <><section className="space-y-5"><div className="flex flex-col justify-between gap-4 md:flex-row md:items-end"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Statistics · Event / department / date range</p><h1 className="mt-2 text-3xl font-black text-[#10203B]">Attendance reports</h1><p className="mt-1 text-sm text-[#64748B]">Generate summaries with Present, Late, Absent, totals, and per-person percentages.</p></div><div className="flex flex-wrap gap-2"><Button variant="glass" onClick={() => void previewPdf('Student')} disabled={previewLoading}><Download size={15} /> Student PDF</Button><Button variant="glass" onClick={() => void previewPdf('Faculty')} disabled={previewLoading}><Download size={15} /> Faculty PDF</Button></div></div>
-    <div className="grid gap-4 sm:grid-cols-4"><Metric label="Present" value={counts.present} tone="green" icon={CheckCircle2} /><Metric label="Late" value={counts.late} tone="amber" icon={Activity} /><Metric label="Absent" value={counts.absent} tone="rose" icon={AlertCircle} /><Metric label="Records" value={rows.length} tone="blue" icon={FileText} /></div>
-    <div className={panelClass + ' p-5'}><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5"><select className={inputClass} value={eventId} onChange={event => setEventId(event.target.value)}><option value="">All events</option>{state.events.map(event => <option key={event.id} value={event.id}>{event.name}</option>)}</select><select className={inputClass} value={department} onChange={event => setDepartment(event.target.value)}><option value="">All departments</option>{departments.map(value => <option key={value}>{value}</option>)}</select><input type="date" className={inputClass} value={startDate} onChange={event => setStartDate(event.target.value)} /><input type="date" className={inputClass} value={endDate} onChange={event => setEndDate(event.target.value)} /><select className={inputClass} value={role} onChange={event => setRole(event.target.value as typeof role)}><option>All</option><option>Student</option><option>Faculty</option></select></div><div className="mt-4 flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 p-3 text-xs text-sky-800/80"><BarChart3 size={16} /> Attendance percentage = events attended (Present or Late) ÷ required events × 100.</div></div>
-    <div className="grid gap-5 lg:grid-cols-[1.2fr_1fr]"><div className="overflow-x-auto rounded-2xl border border-[#E2E3DF]"><table className="w-full min-w-[720px] text-left text-sm"><thead className="border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B]"><tr><th className="px-5 py-4">Person</th><th className="px-5 py-4">Event</th><th className="px-5 py-4">Status</th><th className="px-5 py-4">Percentage</th></tr></thead><tbody className="divide-y divide-white/[0.06]">{rows.map(row => <tr key={`${row.id}-${row.personId}`}><td className="px-5 py-4"><p className="font-semibold text-[#10203B]">{row.name}</p><p className="text-xs text-[#64748B]">{row.personId} · {row.department}</p></td><td className="px-5 py-4 text-[#10203B]/60">{row.eventId}</td><td className="px-5 py-4"><StatusBadge status={statusTone(row.status)}>{row.status}</StatusBadge></td><td className="px-5 py-4 font-semibold text-[#C2410C]">{getAttendancePercentage(row.personId, row.role, state)}%</td></tr>)}</tbody></table>{rows.length === 0 && <div className="p-8"><EmptyState message="No attendance rows match these report filters." /></div>}</div><div className={panelClass + ' p-5'}><h2 className="font-bold text-[#10203B]">Per-person attendance</h2><p className="mt-1 text-xs text-[#64748B]">Required events only; pending and cancelled events are excluded.</p><div className="mt-4 space-y-3">{state.users.filter(user => user.role !== 'Admin').map(user => { const percentage = getAttendancePercentage(user.id, user.role === 'Faculty' ? 'Faculty' : 'Student', state); return <div key={user.id}><div className="mb-1 flex justify-between text-xs"><span className="text-[#10203B]/65">{user.name}</span><span className="font-bold text-[#C2410C]">{percentage}%</span></div><div className="h-1.5 overflow-hidden rounded-full bg-[#FAF9F5]"><div className="h-full rounded-full bg-[#C2410C]" style={{ width: `${percentage}%` }} /></div></div>; })}</div></div></div>
-  </section>{previewLoading && <div role="status" className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/45 p-4"><div className="rounded-2xl bg-white px-6 py-5 text-sm font-semibold text-[#10203B] shadow-2xl">Preparing PDF preview…</div></div>}{previewError && <div role="alert" className="fixed bottom-5 right-5 z-[121] max-w-sm rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700 shadow-xl">{previewError}</div>}{preview && <div className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-950/70 p-3 sm:p-6" role="dialog" aria-modal="true" aria-labelledby="attendance-pdf-preview-title"><section className="flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"><header className="flex items-center justify-between gap-4 border-b border-[#E2E3DF] px-4 py-3 sm:px-6"><div><h2 id="attendance-pdf-preview-title" className="text-lg font-bold text-[#10203B]">{preview.title}</h2><p className="text-xs text-[#64748B]">Review the report before downloading.</p></div><button type="button" onClick={closePreview} aria-label="Close PDF preview" className="rounded-lg p-2 text-[#64748B] hover:bg-[#FAF9F5] hover:text-[#10203B]"><X size={19} /></button></header><div className="min-h-0 flex-1 bg-slate-100 p-2 sm:p-4"><iframe src={preview.url} title={`${preview.title} PDF preview`} className="h-full w-full rounded-lg border border-[#CBD5E1] bg-white" /></div><footer className="flex flex-col-reverse gap-2 border-t border-[#E2E3DF] px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6"><p className="text-xs text-[#64748B]">If the embedded viewer is unavailable, use Download PDF to save the report.</p><div className="flex justify-end gap-2"><Button variant="glass" onClick={closePreview}>Close</Button><button type="button" onClick={() => { const link = document.createElement('a'); link.href = preview.url; link.download = preview.filename; link.click(); }} className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#F97316] px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-[#EA580C]"><Download size={15} /> Download PDF</button></div></footer></section></div>}</>;
+  const savePreviewToDrive = async () => {
+    if (!preview || driveSaving) return;
+    setDriveSaving(true);
+    setDriveFeedback('');
+    setDriveFeedbackError(false);
+    try {
+      const saved = await eventApi.saveAttendanceReportToDrive(preview.reportType, preview.filename, preview.blob);
+      setDriveFeedback(saved.duplicate
+        ? `${saved.name} is already in your Google Drive; no duplicate was created.`
+        : `${saved.name} was saved privately to your Google Drive.`);
+      setDriveStatus(status => status ? { ...status, connected: true } : status);
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : 'The attendance report could not be saved to Google Drive.';
+      setDriveFeedbackError(true);
+      setDriveFeedback(message);
+      if (/reconnect|authorization/i.test(message)) setDriveStatus(status => status ? { ...status, connected: false } : status);
+      if (/disabled by an Admin/i.test(message)) setDriveStatus(status => status ? { ...status, enabled: false } : status);
+    } finally {
+      setDriveSaving(false);
+    }
+  };
+  const downloadPreview = async () => {
+    if (!preview) return;
+    setDriveFeedback('');
+    setDriveFeedbackError(false);
+    try {
+      await eventApi.logAttendanceReportExport(preview.reportType);
+      const link = document.createElement('a');
+      link.href = preview.url;
+      link.download = preview.filename;
+      link.click();
+    } catch (caught) {
+      setDriveFeedbackError(true);
+      setDriveFeedback(caught instanceof Error
+        ? `The PDF was not downloaded because its export could not be recorded: ${caught.message}`
+        : 'The PDF was not downloaded because its export could not be recorded.');
+    }
+  };
+  return <><section className="space-y-5">
+    <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
+      <div>
+        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Statistics · Event / department / date range</p>
+        <h1 className="mt-2 text-3xl font-black text-[#10203B]">Attendance reports</h1>
+        <p className="mt-1 text-sm text-[#64748B]">Generate summaries with Present, Late, Absent, and totals.</p>
+      </div>
+      <div className="grid grid-cols-1 gap-2 sm:flex sm:flex-wrap">
+        <Button className="w-full sm:w-auto" variant="glass" onClick={() => void previewPdf('Student')} disabled={previewLoading}><Download size={15} /> Student PDF</Button>
+        <Button className="w-full sm:w-auto" variant="glass" onClick={() => void previewPdf('Faculty')} disabled={previewLoading}><Download size={15} /> Faculty PDF</Button>
+      </div>
+    </div>
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <Metric label="Present" value={counts.present} tone="green" icon={CheckCircle2} />
+      <Metric label="Late" value={counts.late} tone="amber" icon={Activity} />
+      <Metric label="Absent" value={counts.absent} tone="rose" icon={AlertCircle} />
+      <Metric label="Records" value={visibleRows.length} tone="blue" icon={FileText} />
+    </div>
+    <div className={panelClass + ' p-4 sm:p-5'}>
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
+        <label className="relative min-w-0 2xl:col-span-2">
+          <span className="sr-only">Search report rows</span>
+          <Search size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#94A3B8]" />
+          <input aria-label="Search report rows" className={inputClass + ' pl-10'} value={searchQuery} onChange={event => setSearchQuery(event.target.value)} placeholder="Search person, ID, department, event" />
+        </label>
+        <select aria-label="Filter reports by event" className={inputClass} value={eventId} onChange={event => setEventId(event.target.value)}><option value="">All events</option>{state.events.map(event => <option key={event.id} value={event.id}>{event.name}</option>)}</select>
+        <select aria-label="Filter reports by department" className={inputClass} value={department} onChange={event => setDepartment(event.target.value)}><option value="">All departments</option>{departments.map(value => <option key={value}>{value}</option>)}</select>
+        <label><span className="sr-only">Start date</span><input aria-label="Start date" type="date" className={inputClass} value={startDate} onChange={event => setStartDate(event.target.value)} /></label>
+        <label><span className="sr-only">End date</span><input aria-label="End date" type="date" className={inputClass} value={endDate} onChange={event => setEndDate(event.target.value)} /></label>
+        <select aria-label="Filter reports by role" className={inputClass} value={role} onChange={event => setRole(event.target.value as typeof role)}><option>All</option><option>Student</option><option>Faculty</option></select>
+      </div>
+      <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 sm:flex sm:shrink-0">
+          <label className="min-w-0">
+            <span className="sr-only">Sort report rows</span>
+            <select aria-label="Sort report rows" className={inputClass} value={sortBy} onChange={event => setSortBy(event.target.value as typeof sortBy)}>
+              <option value="person">Sort: person</option><option value="event">Sort: event</option><option value="status">Sort: status</option>
+            </select>
+          </label>
+          <button type="button" aria-label={`Sort ${sortDirection === 'asc' ? 'descending' : 'ascending'}`} onClick={() => setSortDirection(current => current === 'asc' ? 'desc' : 'asc')} className="min-h-11 rounded-xl border border-[#E2E3DF] px-3 text-xs font-semibold text-[#475569] hover:bg-[#FAF9F5]">
+            {sortDirection === 'asc' ? 'Ascending' : 'Descending'}
+          </button>
+        </div>
+      </div>
+    </div>
+    <p role="status" aria-live="polite" className="text-xs text-[#64748B]">Showing {visibleRows.length} of {rows.length} matching report rows</p>
+    <div className="grid gap-5">
+      <div data-testid="report-list" className="rounded-2xl border border-[#E2E3DF] bg-white">
+        {visibleRows.length === 0
+          ? <div className="p-4 sm:p-8"><EmptyState message="No attendance rows match these report filters." /></div>
+          : <table role="table" aria-label="Attendance report rows" className="block w-full text-left text-sm 2xl:table">
+            <thead role="rowgroup" className="hidden border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B] 2xl:table-header-group">
+              <tr role="row">
+                <th role="columnheader" className="w-[30%] px-3 py-4">Person</th>
+                <th role="columnheader" className="w-[32%] px-3 py-4">Event</th>
+                <th role="columnheader" className="w-[38%] px-3 py-4">Status</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup" className="block divide-y divide-[#E2E3DF] 2xl:table-row-group">
+              {visibleRows.map(row => (
+                <tr role="row" key={`${row.id}-${row.personId}`} data-testid="report-row" className="mb-3 grid grid-cols-1 gap-3 rounded-xl border border-[#E2E3DF] bg-white p-4 last:mb-0 sm:grid-cols-2 2xl:mb-0 2xl:table-row 2xl:rounded-none 2xl:border-0 2xl:p-0">
+                  <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4">
+                    <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Person</span>
+                    <div className="min-w-0"><p className="break-words font-semibold text-[#10203B]">{row.name}</p><p className="break-all text-xs text-[#64748B]">{row.personId} · {row.department}</p></div>
+                  </td>
+                  <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
+                    <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Event</span>
+                    <span data-testid="report-event-name" className="break-words text-[#10203B]/75">{eventNames.get(row.eventId) ?? row.eventId}</span>
+                  </td>
+                  <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
+                    <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Status</span>
+                    <StatusBadge status={statusTone(row.status)}>{row.status}</StatusBadge>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>}
+      </div>
+    </div>
+  </section>{previewLoading && <div role="status" className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/45 p-4"><div className="rounded-2xl bg-white px-6 py-5 text-sm font-semibold text-[#10203B] shadow-2xl">Preparing PDF preview…</div></div>}{previewError && <div role="alert" className="fixed bottom-5 right-5 z-[121] max-w-sm rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700 shadow-xl">{previewError}</div>}{preview && <div className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-950/70 p-3 sm:p-6" role="dialog" aria-modal="true" aria-labelledby="attendance-pdf-preview-title"><section className="flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"><header className="flex items-center justify-between gap-4 border-b border-[#E2E3DF] px-4 py-3 sm:px-6"><div><h2 id="attendance-pdf-preview-title" className="text-lg font-bold text-[#10203B]">{preview.title}</h2><p className="text-xs text-[#64748B]">Review the report before downloading.</p></div><button type="button" onClick={closePreview} aria-label="Close PDF preview" className="rounded-lg p-2 text-[#64748B] hover:bg-[#FAF9F5] hover:text-[#10203B]"><X size={19} /></button></header><div className="min-h-0 flex-1 bg-slate-100 p-2 sm:p-4"><iframe src={preview.url} title={`${preview.title} PDF preview`} className="h-full w-full rounded-lg border border-[#CBD5E1] bg-white" /></div><footer className="flex flex-col gap-3 border-t border-[#E2E3DF] px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6"><div className="space-y-1"><p className="text-xs text-[#64748B]">If the embedded viewer is unavailable, use Download PDF to save the report.</p>{driveFeedback && <p role={driveFeedbackError ? 'alert' : 'status'} className={`text-xs ${driveFeedbackError ? 'text-rose-700' : 'text-emerald-700'}`}>{driveFeedback}</p>}</div><div className="flex flex-wrap justify-end gap-2"><Button variant="glass" onClick={closePreview}>Close</Button><button type="button" onClick={() => void savePreviewToDrive()} disabled={driveSaving || !driveStatus?.enabled || !driveStatus.connected} className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#CBD5E1] px-4 py-2 text-sm font-bold text-[#10203B] hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50">{driveSaving ? 'Saving…' : 'Save to Google Drive'}</button>{(!driveStatus?.connected || !driveStatus.enabled) && <button type="button" onClick={() => onNavigate('settings')} className="inline-flex items-center justify-center rounded-xl border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50">{driveStatus?.connected ? 'Enable Drive in settings' : 'Connect Drive in settings'}</button>}<button type="button" onClick={() => void downloadPreview()} className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#F97316] px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-[#EA580C]"><Download size={15} /> Download PDF</button></div></footer></section></div>}</>;
 }
 
 function DashboardSection({ state, onNavigate }: { state: AdminState; onNavigate: (section: AdminSection) => void }) {
   const live = getLiveEvent(state);
   const counts = live ? getAttendanceCounts(live.id, state) : { present: 0, late: 0, absent: 0, total: 0 };
   const upcoming = state.events.filter(event => event.status === 'Approved');
-  const [calendarStatus, setCalendarStatus] = useState<{ configured: boolean; connected: boolean; enabled: boolean; settingAvailable: boolean; missing: string[] } | null>(null);
+  const [calendarStatus, setCalendarStatus] = useState<{ configured: boolean; calendarIdConfigured: boolean; connected: boolean; enabled: boolean; settingAvailable: boolean; missing: string[] } | null>(null);
   useEffect(() => {
     let active = true;
     eventApi.googleCalendarStatus()
-      .then(status => { if (active) setCalendarStatus(status); })
-      .catch(() => { if (active) setCalendarStatus({ configured: false, connected: false, enabled: false, settingAvailable: false, missing: [] }); });
+      .then(status => {
+        if (active) setCalendarStatus({
+          configured: status.configured === true,
+          calendarIdConfigured: status.calendarIdConfigured,
+          connected: status.connected === true,
+          enabled: status.enabled,
+          settingAvailable: status.settingAvailable,
+          missing: status.missing ?? [],
+        });
+      })
+      .catch(() => { if (active) setCalendarStatus({ configured: false, calendarIdConfigured: false, connected: false, enabled: false, settingAvailable: false, missing: [] }); });
     return () => { active = false; };
   }, []);
   const calendarUrl = 'https://calendar.google.com/calendar/u/0/r';
@@ -1255,46 +1508,28 @@ function DashboardSection({ state, onNavigate }: { state: AdminState; onNavigate
         invention here.
       */}
       <section className={panelClass + ' p-5'}><div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#94A3B8]">Schedule</p><h2 className="mt-1 text-xl font-bold text-[#10203B]">Approved, not yet started</h2></div><span className="rounded-full bg-amber-400/10 px-2.5 py-1 text-xs font-bold text-amber-200">{upcoming.length}</span></div>{upcoming.length ? <div className="space-y-3">{upcoming.slice(0, 5).map(event => <div key={event.id} className="flex items-center justify-between gap-3 rounded-xl border border-[#E2E3DF] p-3"><div className="min-w-0"><p className="truncate text-sm font-semibold text-[#10203B]">{event.name}</p><p className="text-xs text-[#64748B]">{event.date} · {event.start}–{event.end}</p></div><button type="button" onClick={() => onNavigate('events')} className="rounded-lg p-2 text-[#64748B] hover:bg-[#FFF1E6] hover:text-[#C2410C]" title="Open event"><ArrowRight size={16} /></button></div>)}</div> : <EmptyState message="No approved events are scheduled." />}</section></div>
-    <section className={panelClass + ' p-5'}><div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#94A3B8]">Required administration</p><h2 className="mt-1 text-xl font-bold text-[#10203B]">Workspace shortcuts</h2></div></div><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{([{ id: 'users', label: 'Manage users', text: 'Accounts and RBAC', icon: Users }, { id: 'events', label: 'Manage events', text: 'Schedule and approve', icon: CalendarDays }, { id: 'attendance', label: 'Monitor attendance', text: 'Correct records', icon: ClipboardCheck }, { id: 'reports', label: 'Generate reports', text: 'PDF and percentages', icon: FileText }] as const).map(item => <button type="button" key={item.id} onClick={() => onNavigate(item.id)} className="flex items-center gap-3 rounded-xl border border-[#E2E3DF] p-4 text-left transition hover:border-[#F97316] hover:bg-sky-50"><span className="rounded-lg bg-[#FFF1E6] p-2 text-[#C2410C]"><item.icon size={17} /></span><span><span className="block text-sm font-semibold text-[#10203B]">{item.label}</span><span className="block text-xs text-[#64748B]">{item.text}</span></span></button>)}</div></section>
+    <section className={panelClass + ' p-5'}><div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#94A3B8]">Required administration</p><h2 className="mt-1 text-xl font-bold text-[#10203B]">Workspace shortcuts</h2></div></div><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{([{ id: 'users', label: 'Manage users', text: 'Accounts and RBAC', icon: Users }, { id: 'events', label: 'Manage events', text: 'Schedule and approve', icon: CalendarDays }, { id: 'attendance', label: 'Monitor attendance', text: 'Correct records', icon: ClipboardCheck }, { id: 'reports', label: 'Generate reports', text: 'PDF reports', icon: FileText }] as const).map(item => <button type="button" key={item.id} onClick={() => onNavigate(item.id)} className="flex items-center gap-3 rounded-xl border border-[#E2E3DF] p-4 text-left transition hover:border-[#F97316] hover:bg-sky-50"><span className="rounded-lg bg-[#FFF1E6] p-2 text-[#C2410C]"><item.icon size={17} /></span><span><span className="block text-sm font-semibold text-[#10203B]">{item.label}</span><span className="block text-xs text-[#64748B]">{item.text}</span></span></button>)}</div></section>
   </section>;
 }
 
 
 function FeedbackSection({ state }: { state: AdminState }) {
-  const [selectedId, setSelectedId] = useState(state.forms[0]?.id || '');
-  const selected = state.forms.find(form => form.id === selectedId);
-  const [formTitle, setFormTitle] = useState('');
-  const [formEventId, setFormEventId] = useState('');
-  const [formActive, setFormActive] = useState(true);
-  const [questionText, setQuestionText] = useState('How would you rate the event?\nWhat can be improved?');
-  const [error, setError] = useState('');
-  const results = selectedId ? getFormResults(selectedId) : [];
-  // Per-event feedback, selected BY EVENT.
-  //
-  // WHY A SEPARATE SELECTOR. The form builder above is driven by
-  // `state.forms`; this is driven by `state.feedback`, which is a different
-  // record written by a different screen. Grouping the panel by event is what
-  // makes it answer the question an organizer actually has - "what did
-  // attendees say about THIS event" - instead of one undifferentiated list.
   const [feedbackEventId, setFeedbackEventId] = useState(state.events[0]?.id || '');
   const feedbackEvent = state.events.find(event => event.id === feedbackEventId) || state.events[0];
   const feedbackRows = state.feedback.filter(row => row.eventId === feedbackEvent?.id);
   const feedbackAverage = feedbackRows.length
     ? (feedbackRows.reduce((total, row) => total + row.rating, 0) / feedbackRows.length).toFixed(1)
     : '--';
-  const selectForm = (form?: EvaluationForm) => { const nextId = form?.id || ''; setSelectedId(nextId); setFormTitle(form?.title || ''); setFormEventId(form?.eventId || state.events[0]?.id || ''); setFormActive(form?.active ?? true); setQuestionText(form?.questions.map(question => question.prompt).join('\n') || ''); setError(''); };
-  const save = async () => {
-    const prompts = questionText.split('\n').map(prompt => prompt.trim()).filter(Boolean);
-    if (!formTitle.trim() || !formEventId || !prompts.length) return setError('Add a title, event, and at least one question.');
-    try { const existing = selected?.questions || []; const form = await saveForm({ id: selectedId || undefined, title: formTitle, eventId: formEventId, active: formActive, questions: prompts.map((prompt, index) => ({ id: existing[index]?.id || `Q-${Date.now()}-${index}`, prompt, type: existing[index]?.type || (index === prompts.length - 1 ? 'text' : 'rating'), required: existing[index]?.required ?? index < 2 })) }); selectForm(form); setError(''); } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to save form.'); }
-  };
-  return <section className="space-y-5"><div className="flex flex-col justify-between gap-4 md:flex-row md:items-end"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Create · Configure · Review</p><h1 className="mt-2 text-3xl font-black text-[#10203B]">Feedback & evaluations</h1><p className="mt-1 text-sm text-[#64748B]">Create event forms, associate them with events, and review compiled attendee results.</p></div><Button variant="glass" onClick={() => selectForm()}><Plus size={16} /> New form</Button></div>
-    <div className="grid gap-5 xl:grid-cols-[1fr_1.1fr]"><section className={panelClass + ' p-5'}><div className="mb-5 flex items-center gap-3"><span className="rounded-xl bg-[#FFF1E6] p-2.5 text-[#C2410C]"><MessageSquare size={18} /></span><div><h2 className="font-bold text-[#10203B]">Form builder</h2><p className="text-xs text-[#64748B]">One question per line</p></div></div><div className="space-y-4"><label><span className={labelClass}>Form title</span><input className={inputClass} value={formTitle} onChange={event => setFormTitle(event.target.value)} placeholder="Event evaluation" /></label><label><span className={labelClass}>Associate with event</span><select className={inputClass} value={formEventId} onChange={event => setFormEventId(event.target.value)}><option value="">Select event</option>{state.events.filter(event => event.status !== 'Cancelled').map(event => <option key={event.id} value={event.id}>{event.name}</option>)}</select></label><label><span className={labelClass}>Questions</span><textarea className={inputClass} rows={6} value={questionText} onChange={event => setQuestionText(event.target.value)} placeholder="One question per line" /></label><label className="flex items-center gap-3 text-sm text-[#10203B]/65"><input type="checkbox" checked={formActive} onChange={event => setFormActive(event.target.checked)} /> Form is active for attendees</label>{error && <p className="text-sm text-rose-200">{error}</p>}<div className="flex justify-end gap-3"><Button variant="glass" onClick={() => selectForm()}>Clear</Button><Button onClick={save}>{selectedId ? 'Save form' : 'Create form'}</Button></div></div></section>
-      <section className={panelClass + ' p-5'}><div className="mb-5 flex items-center justify-between gap-3"><div><h2 className="font-bold text-[#10203B]">Compiled results</h2><p className="text-xs text-[#64748B]">{selected ? `${results.length} attendee responses` : 'Select or create a form'}</p></div><select className={inputClass + ' max-w-56'} value={selectedId} onChange={event => selectForm(state.forms.find(form => form.id === event.target.value))}><option value="">Select form</option>{state.forms.map(form => <option key={form.id} value={form.id}>{form.title}</option>)}</select></div>{selected ? <>{selected.questions.map(question => <div key={question.id} className="mb-4 rounded-xl border border-[#E2E3DF] p-4"><p className="text-sm font-semibold text-[#10203B]/80">{question.prompt}</p><div className="mt-3 space-y-2">{results.slice(0, 5).map(response => <div key={response.id} className="flex justify-between gap-3 text-xs"><span className="text-[#10203B]/50">{response.attendeeName}</span><span className="text-right text-[#C2410C]">{response.answers[question.id] || '—'}</span></div>)}</div></div>)}<div className="mt-5 flex justify-end"><Button variant="glass" className="text-rose-200" onClick={async () => { if (window.confirm(`Delete ${selected.title}?`)) { try { await removeForm(selected.id); selectForm(); } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to delete form.'); } } }}><Trash2 size={15} /> Delete form</Button></div></> : <EmptyState message="No evaluation form selected." />}</section></div>
-    <section className={panelClass + ' p-5'} data-testid="event-feedback-panel">
+  return <section className="space-y-5" data-testid="event-feedback-panel">
+    <div>
+      <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Attendee ratings · Comments</p>
+      <h1 className="mt-2 text-3xl font-black text-[#10203B]">Event feedback</h1>
+      <p className="mt-1 text-sm text-[#64748B]">Review ratings and comments submitted by attendees after each event.</p>
+    </div>
+    <section className={panelClass + ' p-5'}>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="font-bold text-[#10203B]">Event feedback</h2>
+          <h2 className="font-bold text-[#10203B]">Attendee responses</h2>
           <p className="text-xs text-[#64748B]">Ratings and comments attendees submitted after attendance</p>
         </div>
         <select aria-label="Select event feedback" className={inputClass + ' max-w-56'} value={feedbackEvent?.id || ''} onChange={event => setFeedbackEventId(event.target.value)}>
@@ -1443,5 +1678,5 @@ export default function AdminWorkspace() {
   const user = AuthService.getCurrentUser();
   if (loadingState) return <div className="flex min-h-64 items-center justify-center text-sm text-[#64748B]">Loading administrator workspace…</div>;
   if (workspaceError) return <div role="alert" className="rounded-2xl border border-rose-400/20 bg-rose-400/10 p-5 text-sm text-rose-200">{workspaceError}</div>;
-  return <div className="min-h-full"><div className="mb-6 flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#94A3B8]">Signed in as {user?.name || 'Administrator'}</p><p className="mt-1 text-sm text-[#64748B]">Required Admin functions · functional requirements workspace</p></div><div className="flex items-center gap-3"><p role="status" data-testid="admin-sync-status" className={`text-xs ${syncFailed ? 'font-semibold text-amber-600' : pollExhausted ? 'font-semibold text-amber-600' : 'text-[#94A3B8]'}`}>{syncFailed ? 'Showing the last loaded data \u2014 the latest refresh failed' : pollExhausted ? 'Live updates paused \u2014 refresh to resume' : lastSyncedAt ? `Live \u00b7 updated ${lastSyncedAt.toLocaleTimeString()}` : 'Loading\u2026'}</p><button type="button" onClick={() => void refreshNow()} data-testid="admin-refresh-now" className="shrink-0 rounded-lg border border-[#E2E3DF] px-2.5 py-1 text-[11px] font-semibold text-[#475569] transition hover:bg-[#FAF9F5] hover:text-[#10203B]">Refresh now</button></div></div>{section === 'dashboard' && <DashboardSection state={state} onNavigate={go} />}{section === 'signups' && <SignupRequestsSection />}{section === 'users' && <UsersSection users={state.users} />}{section === 'events' && <EventsSection />}{section === 'archive' && <ArchiveSection />}{section === 'attendance' && <AttendanceSection events={state.events} attendance={state.attendance} users={state.users} />}{section === 'reports' && <ReportsSection state={state} />}{section === 'feedback' && <FeedbackSection state={state} />}{section === 'announcements' && <AdminAnnouncementsSection />}{section === 'settings' && <SettingsSection />}</div>;
+  return <div className="min-h-full"><div className="mb-6 flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#94A3B8]">Signed in as {user?.name || 'Administrator'}</p><p className="mt-1 text-sm text-[#64748B]">Required Admin functions · functional requirements workspace</p></div><div className="flex items-center gap-3"><p role="status" data-testid="admin-sync-status" className={`text-xs ${syncFailed ? 'font-semibold text-amber-600' : pollExhausted ? 'font-semibold text-amber-600' : 'text-[#94A3B8]'}`}>{syncFailed ? 'Showing the last loaded data \u2014 the latest refresh failed' : pollExhausted ? 'Live updates paused \u2014 refresh to resume' : lastSyncedAt ? `Live \u00b7 updated ${lastSyncedAt.toLocaleTimeString()}` : 'Loading\u2026'}</p><button type="button" onClick={() => void refreshNow()} data-testid="admin-refresh-now" className="shrink-0 rounded-lg border border-[#E2E3DF] px-2.5 py-1 text-[11px] font-semibold text-[#475569] transition hover:bg-[#FAF9F5] hover:text-[#10203B]">Refresh now</button></div></div>{section === 'dashboard' && <DashboardSection state={state} onNavigate={go} />}{section === 'signups' && <SignupRequestsSection />}{section === 'users' && <UsersSection users={state.users} />}{section === 'events' && <EventsSection />}{section === 'archive' && <ArchiveSection />}{section === 'attendance' && <AttendanceSection events={state.events} attendance={state.attendance} users={state.users} />}{section === 'reports' && <ReportsSection state={state} onNavigate={go} />}{section === 'feedback' && <FeedbackSection state={state} />}{section === 'announcements' && <AdminAnnouncementsSection />}{section === 'settings' && <SettingsSection />}</div>;
 }

@@ -10,6 +10,6 @@ const userProfileSchema = new mongoose.Schema({
   department: { type: String, default: '', maxlength: 150 },
   cardIdentifier: { type: String, default: null, maxlength: 120 },
   cardIdentifierNormalized: { type: String, unique: true, sparse: true, index: true },
-}, { versionKey: false });
+}, { versionKey: 'revision', optimisticConcurrency: true });
 
 export default mongoose.models.UserProfile || mongoose.model('UserProfile', userProfileSchema);

@@ -24,7 +24,7 @@ router.route('/profile/').get(requireAuthentication, controller.profile).patch(r
 // the global CSRF middleware, and the nonce binds the credential to this session.
 router.post('/auth/google/session/', googleAuthLimiter, requireObjectBody, asyncRoute(controller.googleSession));
 router.post('/auth/google/', googleAuthLimiter, requireObjectBody, asyncRoute(controller.googleAuthenticate));
-router.post('/auth/google/complete-profile/', requireObjectBody, asyncRoute(controller.googleCompleteProfile));
+router.post('/auth/google/complete-profile/', googleAuthLimiter, requireObjectBody, asyncRoute(controller.googleCompleteProfile));
 router.post('/auth/google/link/', requireAuthentication, requireObjectBody, asyncRoute(controller.googleLink));
 router.get(
   '/auth/google/calendar/authorize/',
@@ -34,9 +34,19 @@ router.get(
   requireAdminSettingsChange,
   asyncRoute(controller.googleCalendarAuthorize),
 );
+router.get(
+  '/auth/google/drive/authorize/',
+  requireAuthentication,
+  requireRole('admin'),
+  requireAdminSettingsAccess,
+  requireAdminSettingsChange,
+  asyncRoute(controller.googleDriveAuthorize),
+);
 router.get('/auth/google/calendar/status/', requireAuthentication, asyncRoute(controller.googleCalendarStatus));
+router.get('/auth/google/drive/status/', requireAuthentication, requireRole('admin'), asyncRoute(controller.googleDriveStatus));
 // The callback uses the signed session state and does not need a second login
 // prompt; its authorization code is exchanged only on the backend.
+router.get('/auth/google/drive/callback/', asyncRoute(controller.googleCalendarCallback));
 router.get('/auth/google/calendar/callback/', asyncRoute(controller.googleCalendarCallback));
 
 export default router;

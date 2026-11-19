@@ -54,6 +54,12 @@
 }
 
 @layer components {
+  .signup-status-tabs-container { container-type: inline-size; }
+  .signup-status-tabs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
+  @container (min-width: 14rem) {
+    .signup-status-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  }
+
   .app-card {
     border: 1px solid var(--app-border);
     border-radius: 1rem;

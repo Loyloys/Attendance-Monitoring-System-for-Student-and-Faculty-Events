@@ -140,6 +140,7 @@ export function serializeEventContext(event, context) {
 
   return {
     id: event._id,
+    revision: Number.isSafeInteger(event.revision) ? event.revision : 0,
     name: event.name,
     description: event.description || '',
     starts_at: iso(event.startsAt),

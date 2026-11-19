@@ -3,6 +3,8 @@ import { approvalStatusOf } from '../middleware/authentication.js';
 export function serializeAuthUser(user) {
   return {
     id: user.username,
+    revision: Number.isSafeInteger(user.revision) ? user.revision : 0,
+    profileRevision: Number.isSafeInteger(user.profile?.revision) ? user.profile.revision : 0,
     username: user.username,
     email: user.email || '',
     name: user.profile.displayName,

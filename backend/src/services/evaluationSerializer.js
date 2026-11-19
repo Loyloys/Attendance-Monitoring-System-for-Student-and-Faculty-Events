@@ -1,6 +1,7 @@
 export function serializeEvaluationForm(form) {
   return {
     id: form._id,
+    revision: Number.isSafeInteger(form.revision) ? form.revision : 0,
     title: form.title,
     eventId: form.eventId,
     questions: form.questions.map((question) => ({

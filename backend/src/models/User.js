@@ -24,6 +24,14 @@ const userSchema = new mongoose.Schema({
   // Calendar refresh credentials are encrypted at rest and are never serialized.
   googleCalendarRefreshTokenEncrypted: { type: String, default: null, select: false },
   googleCalendarConnectedAt: { type: Date, default: null },
+  googleCalendarOAuthClientId: { type: String, default: '', select: false },
+  googleCalendarReconnectRequired: { type: Boolean, default: false },
+  // Drive credentials are independent from Calendar so either integration can
+  // be disconnected without invalidating the other's stored authorization.
+  googleDriveRefreshTokenEncrypted: { type: String, default: null, select: false },
+  googleDriveConnectedAt: { type: Date, default: null },
+  googleDriveOAuthClientId: { type: String, default: '', select: false },
+  googleDriveReconnectRequired: { type: Boolean, default: false },
   profileCompleted: { type: Boolean, default: true },
   firstName: { type: String, default: '', maxlength: 150 },
   lastName: { type: String, default: '', maxlength: 150 },
@@ -48,7 +56,7 @@ const userSchema = new mongoose.Schema({
   lastLogin: { type: Date, default: null },
   dateJoined: { type: Date, default: Date.now },
   dataSource: { type: String, enum: ['managed', 'migration', 'demo', 'legacy-browser', 'google'], default: 'managed', index: true },
-}, { versionKey: false });
+}, { versionKey: 'revision', optimisticConcurrency: true });
 
 userSchema.index({ usernameNormalized: 1, emailNormalized: 1 });
 

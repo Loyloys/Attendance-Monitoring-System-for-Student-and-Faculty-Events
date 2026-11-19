@@ -65,7 +65,7 @@ const eventSchema = new mongoose.Schema({
   archivedBy: { type: String, default: null },
   createdAt: { type: Date, default: Date.now },
   dataSource: { type: String, enum: ['managed', 'migration', 'demo', 'legacy-browser'], default: 'managed', index: true },
-}, { versionKey: false });
+}, { versionKey: 'revision', optimisticConcurrency: true });
 
 eventSchema.index({ startsAt: 1, name: 1 });
 eventSchema.index({ supervisors: 1 });

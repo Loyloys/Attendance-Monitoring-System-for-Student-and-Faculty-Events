@@ -38,7 +38,7 @@ process.env.GOOGLE_AUTH_RATE_LIMIT = '2000';
 // default (10 per 15 minutes) from a single IP, so the budget is raised HERE
 // rather than weakened in the product default.
 process.env.EMAIL_ACTION_RATE_LIMIT = '500';
-process.env.GOOGLE_CLIENT_ID = '1234567890-test.apps.googleusercontent.com';
+process.env.CUSTOM_GOOGLE_CLIENT_ID = '1234567890-test.apps.googleusercontent.com';
 // Encrypts stored QR credentials. Test-only value; the real one is an operator
 // secret that must never appear in source control.
 process.env.EVENT_QR_ENCRYPTION_KEY = 'test-only-event-qr-encryption-key-0123456789abcdef';

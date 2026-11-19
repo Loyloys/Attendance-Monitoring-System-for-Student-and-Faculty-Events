@@ -52,6 +52,34 @@ start-app.ps1             Windows launcher for MongoDB + Express + Vite
 - MongoDB Community/Enterprise 6 or newer, reachable at the URI in `backend/.env`.
 - Windows PowerShell is required only for `start-app.ps1`; the application itself runs with standard `npm` commands.
 
+## Data model and normalization
+
+The model keeps identity/profile data separate (`User` to one `UserProfile`), and stores event participation as distinct `EventRegistration`, `EventAttendance`, and `AttendanceSession` relationships. The Mongoose collection set is grouped as follows:
+
+- Identity and access: `User`, `UserProfile`, `SignupRequest`, `RevokedIdentifier`, `LoginAttempt`, `EmailActionToken`, and `PushDevice`.
+- Events and participation: `Event`, `Venue`, `EventRegistration`, `EventAttendance`, `AttendanceSession`, `EventFeedback`, `EventCertificate`, `AttendanceCode`, `EvaluationForm`, and `EvaluationResponse`.
+- Administration and migration support: `AuditLog`, `Announcement`, `SystemSetting`, `Counter`, `MigrationRun`, and `LegacyBrowserSnapshot`.
+
+Feedback, evaluation forms/responses, certificates, and attendance codes are separate records because each has its own lifecycle, permissions, or uniqueness rules.
+
+Some repeated values are deliberate historical snapshots, not normalization defects: an event copies a saved venue's location/geofence so editing the template cannot move an existing event; attendance records mirror verified session qualification for reporting and manual corrections; signup requests retain their review/proof state; and audit, announcement, and legacy-browser records preserve historical labels or payloads. These snapshots are not updated by this change.
+
+`UserProfile.displayName` is the canonical editable name. The older `User.firstName` and `User.lastName` fields remain available as legacy fallbacks, but new signup approvals no longer populate them. Existing documents are not rewritten. This change requires no data migration; rollback is a code rollback, with no database transformation to reverse.
+
+## Database concurrency and consistency
+
+The application uses MongoDB through Mongoose 8.18 (`backend/package.json`). Its supported MongoDB baseline is 6+, but the running server's exact version and topology are deployment properties and are not read from or recorded in source configuration. An operator can verify the deployed version with MongoDB's `buildInfo` command without exposing connection credentials.
+
+MongoDB's WiredTiger storage engine already uses MVCC and snapshot isolation internally: readers can observe a consistent database snapshot while writes proceed. That protects database-level consistency, but it does not by itself prevent an application from saving an old form over a newer edit. For that lost-update problem, the editable Event, EventAttendance, EvaluationForm, SignupRequest, User, UserProfile, and Venue schemas use Mongoose's `revision` version key with optimistic concurrency. The API returns the revision with the affected admin records, and edit requests must submit the revision they originally read. Mongoose compares it during document saves; query-based archive/delete operations use a revision-conditional write. If another edit won first, the server returns HTTP 409 with a reload-and-review message instead of overwriting or deleting newer data. Legacy documents without a revision are initialized conditionally on first edit, so no mass data migration is required.
+
+This protection covers event edits and archive/restore, saved-venue edits and deletion, attendance corrections and removals, account/profile edits and account archive/restore/deletion, signup approval or rejection, and evaluation-form edits/deletion. Evaluation forms and account/event archive actions include the current revision in their API responses and mutation requests. Signup approval constructs the account and profile before persistence, then writes them with the reviewed request inside the existing transaction (or compensating standalone fallback), so a stale approval cannot leave a newly created account behind. Automatic attendance qualification, Google Calendar metadata writes, and other query-based changes to versioned records also increment the revision so an open editor detects them. Attendance scans themselves remain governed by their existing unique event/attendee constraint and duplicate handling; immutable history and append-only records do not need a form revision.
+
+Signup approval and account/profile edits can touch multiple documents. When MongoDB reports a replica set or sharded topology, these operations use an explicit transaction; transaction callbacks are not automatically retried by the application. Transactions require a replica set or sharded cluster (including a single-node replica set for local deployments), not a standalone `mongod`. On standalone deployments, the fallback uses revision-checked writes and compensating cleanup/rollback for handled failures. Compensation cannot guarantee atomicity across an abrupt process or machine failure, so configure a replica set where crash-atomic multi-document updates are required.
+
+Example: if two administrators open the same event at revision 4, the first save succeeds and advances its revision. The other save receives `409 Conflict` and a message such as “This record was changed by another user. Reload and review the latest data before saving again.” The application does not retry or merge the stale form automatically.
+
+To validate changes safely, use only a separately provisioned throwaway database on the isolated test port and set `TEST_MONGODB_URI` explicitly as described in [Tests and builds](#tests-and-builds). Never point the test variable at the local primary or Atlas database: the integration suite clears its test database. This normalization/concurrency change has no migration script and does not create indexes; it does not require a database backup/restore or production data change.
+
 ## Configuration
 
 Create the backend environment file:
@@ -69,7 +97,13 @@ Replace `SESSION_SECRET` with a random value of at least 32 characters. Importan
 | `MONGODB_URI` | MongoDB connection string. |
 | `SESSION_SECRET` | Signs session cookies; keep secret. |
 | `TRUSTED_ORIGINS` | Comma-separated browser origins allowed to call the API. |
+| `TRUSTED_PROXY_ADDRESSES` | Optional comma-separated proxy IPs/CIDRs. Leave empty unless requests arrive through a known reverse proxy; do not use a hop count or wildcard. |
 | `SECURE_COOKIES` | Set `true` behind HTTPS in production. |
+| `API_RATE_LIMIT`, `API_STUDENT_RATE_LIMIT`, `API_FACULTY_RATE_LIMIT`, `API_ADMIN_RATE_LIMIT` | Per-minute API budgets; see the rate-limit defaults below. |
+| `LOGIN_RATE_LIMIT`, `LOGIN_IDENTIFIER_RATE_LIMIT`, `GOOGLE_AUTH_RATE_LIMIT`, `EMAIL_ACTION_RATE_LIMIT`, `EMAIL_ACTION_IP_RATE_LIMIT` | Public login, Google sign-in, and email-action abuse budgets. |
+| `ATTENDANCE_WRITE_RATE_LIMIT`, `REPORT_GENERATION_RATE_LIMIT`, `DRIVE_UPLOAD_RATE_LIMIT` | Per-account budgets for sensitive operations. |
+| `DRIVE_UPLOAD_CONCURRENCY` | Maximum simultaneous Drive report uploads per backend instance. |
+| `ADMIN_SETTINGS_PIN_RATE_LIMIT`, `INTEGRATION_VALIDATION_RATE_LIMIT` | Per-account administrator PIN and external-integration check budgets. |
 | `SQLITE_SOURCE` | Legacy SQLite source used only by the migration script. |
 | `MIGRATION_BACKUP_DIR` | Destination for pre-migration SQLite backups. |
 | `LOCATION_MAX_ACCURACY_METERS` | Reported location accuracy, in metres, above which a check-in is refused as imprecise. Defaults to `100`. |
@@ -82,13 +116,40 @@ Replace `SESSION_SECRET` with a random value of at least 32 characters. Importan
 
 Backend secrets are read only by the backend. No backend secret is exposed through Vite or frontend configuration.
 
+### API traffic protection
+
+The API uses shared, MongoDB-backed fixed-window counters in the existing application database. The `traffic_limit_counters` collection is created by the backend and its expiry index removes old buckets. This keeps limits consistent across backend instances that use the same MongoDB database; counters are not process-local. If MongoDB cannot update a counter, the API fails closed with a generic `503` and `Retry-After: 5` rather than silently disabling protection.
+
+Production defaults are intentionally scoped by endpoint and caller:
+
+| Scope | Default |
+| --- | --- |
+| General anonymous API traffic | 300 requests per IP per minute (`API_RATE_LIMIT`). |
+| Authenticated API traffic | 240/minute per Student, 360/minute per Faculty, 480/minute per Administrator. Keys use the authenticated account ID and server-stored role, not the browser's role or campus IP. |
+| Password login | 120 requests per IP and 20 per submitted identifier per minute (`LOGIN_RATE_LIMIT`, `LOGIN_IDENTIFIER_RATE_LIMIT`); the existing failed-password lock remains a separate control. Identifier keys are HMACed and do not depend on whether the account exists. |
+| Google sign-in | 60 requests per IP per minute (`GOOGLE_AUTH_RATE_LIMIT`). |
+| Email signup, verification, and password setup | 120 requests per IP and 5 per target/account per 15 minutes (`EMAIL_ACTION_IP_RATE_LIMIT`, `EMAIL_ACTION_RATE_LIMIT`). Target identifiers are keyed with a backend-secret HMAC and are never logged. |
+| Attendance writes/scans and event registration | 30 requests per authenticated account per minute (`ATTENDANCE_WRITE_RATE_LIMIT`). |
+| PDF reports and certificate generation/download | 6 requests per authenticated account per minute (`REPORT_GENERATION_RATE_LIMIT`). |
+| Google Drive report uploads | 3 requests per authenticated account per minute plus at most 3 simultaneous uploads per backend instance (`DRIVE_UPLOAD_RATE_LIMIT`, `DRIVE_UPLOAD_CONCURRENCY`). |
+| Administrator PIN verification | 10 requests per authenticated account per 15 minutes (`ADMIN_SETTINGS_PIN_RATE_LIMIT`). |
+| External integration validation | 6 requests per authenticated account per minute (`INTEGRATION_VALIDATION_RATE_LIMIT`). |
+
+The attendance budget allows the app's 10-second live-tracking cadence plus check-in/session actions without letting one account flood write endpoints. General authenticated budgets are account-scoped so students sharing a campus network do not share one low IP quota; the heavier PDF/provider work gets its own lower, dedicated budget.
+
+Development defaults retain a larger general API budget and less restrictive administrator/integration limits. All applicable limits can be raised or lowered with the variables shown above. A rejected request receives `429 Too Many Requests`, a generic message, and `Retry-After`; the response does not reveal whether an account exists. HTTP access logs and 429/503 monitoring use endpoint groups rather than raw paths, and omit IP addresses, query strings, and request bodies. Structured status logs include the endpoint group, status, role where known, and a session-secret-HMAC consumer tag. They contain no raw IP, account ID, password, or token; aggregate these logs in the deployment's monitoring system to track 429/503 rates and top consumers.
+
+Proxy trust is disabled by default. If deploying behind a reverse proxy or load balancer, configure it to remove client-supplied forwarding headers, set its own `X-Forwarded-For`, and prevent direct public access to the backend. Then set `TRUSTED_PROXY_ADDRESSES` to only the proxy's actual IP addresses or CIDRs. Do not set a numeric hop count, `*`, or trust a proxy range that includes untrusted clients. With multiple instances, point all instances at the same MongoDB database and use the same `SESSION_SECRET`. Proxy, load-balancer, and autoscaling configuration remains a separate deployment task and is not changed here.
+
+Provider HTTP requests use bounded timeouts. Drive uploads are load-shed when the per-instance concurrency budget is full and receive `503` with `Retry-After`; no operation is automatically retried. The frontend's existing CSRF recovery only replays a request after the server rejects it in CSRF middleware, before route handlers execute. Do not automatically replay event creation, attendance registration/scans, or report uploads after ambiguous network failures; use explicit idempotency guarantees before adding such retries. If safe idempotent reads are retried by a client, use exponential backoff with jitter and honor `Retry-After`.
+
 Administrator Settings asks for `SU_PIN` before displaying settings. Each setting change also requires a short-lived email code sent to `SU_EMAIL`; configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and `PUBLIC_APP_URL` (and SMTP credentials when required) for delivery. To reset a forgotten PIN, verify the code sent to `SU_EMAIL`, change `SU_PIN` in `backend/.env`, and restart the backend. The login page's public reCAPTCHA status remains available before sign-in.
 
 ### API Integration Health
 
-After unlocking Administrator Settings with `SU_PIN`, use **API Integration Health** to check Google OAuth, Google Calendar, Firebase Cloud Messaging, reCAPTCHA, SMTP, and MongoDB. Results are cached briefly in memory and refreshed automatically; manual checks are rate-limited. Status responses include configuration readiness, a safe diagnostic, and a suggested next step, but never credentials or provider response bodies. These routes retain administrator authentication, settings-PIN, CSRF, and trusted-origin protections; diagnostics do not require the email confirmation used for configuration changes.
+After unlocking Administrator Settings with `SU_PIN`, use **API Integration Health** to check Google OAuth, Google Calendar, Google Drive, Firebase Cloud Messaging, reCAPTCHA, SMTP, and MongoDB. Results are cached briefly in memory and refreshed automatically; manual checks are rate-limited. Status responses include configuration readiness, a safe diagnostic, and a suggested next step, but never credentials or provider response bodies. These routes retain administrator authentication, settings-PIN, CSRF, and trusted-origin protections; diagnostics do not require the email confirmation used for configuration changes.
 
-Checks verify service credentials where a safe provider-side check exists: Calendar uses a read-only event request, Firebase tests service-account authentication and read-only project access without sending a notification, SMTP uses `transporter.verify()` without sending an email, and MongoDB performs a ping. OAuth sign-in and reCAPTCHA can only be confirmed using a real user-submitted credential/token, so their dashboard status may remain **PENDING** until actual authentication. A syntactically valid client/site key alone is not proof of provider access. OpenStreetMap tiles do not require an API key and are not included.
+Checks verify service credentials where a safe provider-side check exists: Calendar uses a read-only event request on the configured shared Calendar, Drive checks only metadata for app-created reports under the current Admin's separate authorization, Firebase uses FCM's non-delivering `validate_only` request, SMTP uses `transporter.verify()` without sending an email, and MongoDB performs a ping. The Firebase check never targets a registered device and never sends a notification. If only frontend Firebase defaults are present, health still verifies backend FCM access but remains **PENDING** until an Admin-saved web config lets the backend compare the browser and service-account project IDs. Google sign-in and reCAPTCHA can only be confirmed using a real user-submitted credential/token; their status remains **PENDING** until a real authentication flow is completed. A syntactically valid client/site key alone is not proof of provider access. Google Drive remains **PENDING** until an Admin authorizes it. OpenStreetMap tiles do not require an API key and are not included.
 
 ## Install
 
@@ -146,27 +207,27 @@ Override the `DEMO_*_PASSWORD` values before seeding when needed. Never run demo
 
 Start MongoDB first. Then either run the VS Code **Run Attendance App** task or use two terminals.
 
-Backend:
+Recommended on Windows: run `start-app.ps1` once. It reuses an already healthy API or frontend rather than starting duplicate processes on ports 8000 and 5173.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-app.ps1
+```
+
+To run the backend and frontend manually, use one terminal for each:
 
 ```powershell
 cd backend
 npm start
 ```
 
-Frontend:
-
 ```powershell
 cd frontend
 npm run dev
 ```
 
-Open `http://localhost:5173`. Vite proxies `/api` to `http://127.0.0.1:8000`. Port 5173 is strict because only the documented local origins are trusted for CSRF.
+Do not start a second backend in another terminal while the API is already running on port 8000; the Vite proxy uses that single API instance. Open `http://localhost:5173`. Vite proxies `/api` to `http://127.0.0.1:8000`. Port 5173 is strict because only the documented local origins are trusted for CSRF.
 
-On Windows, the launcher checks Node and MongoDB, creates `backend/.env` from the example with a random development secret when needed, installs missing dependencies, and starts both processes:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\start-app.ps1
-```
+The launcher checks Node and MongoDB, creates `backend/.env` from the example with a random development secret when needed, installs missing dependencies, checks the API health endpoint, and starts only services that are not already running.
 
 Health check:
 
@@ -322,46 +383,68 @@ Linking an identity to an account you are already signed in to is `POST /api/aut
    - `http://127.0.0.1:5173`
    - your production origin, e.g. `https://attendance.cot.edu`
 5. Copy the client id. It looks like `1234567890-abc.apps.googleusercontent.com`.
+6. Configure three independent Web application OAuth clients: Google Sign-in, Google Drive, and Google Calendar. Add the frontend hosts under *Authorized JavaScript origins* for the Sign-in client. Register `http://localhost:8000/api/auth/google/drive/callback/` only on the Drive client and `http://localhost:8000/api/auth/google/calendar/callback/` only on the Calendar client. For production, use the matching deployed backend origin and callback path for each provider.
+7. Enable **Google Drive API** on the Drive client’s project and **Google Calendar API** on the Calendar client’s project.
+
+Google Sign-in uses the existing Google Identity Services popup and has no OAuth redirect callback. For a real sign-in check, add the authorized frontend origin, configure the OAuth consent screen's audience and support details, and add the test account under *Test users* while the app is in Testing. Publish and complete any required Google verification before allowing external users. A real user authorization is still required; client configuration alone cannot verify sign-in.
 
 ### Environment variables
 
 Backend — `backend/.env`:
 
 ```dotenv
-GOOGLE_CLIENT_ID=1234567890-abc.apps.googleusercontent.com
+CUSTOM_GOOGLE_CLIENT_ID=<google-sign-in-web-client-id>.apps.googleusercontent.com
+GOOGLE_DRIVE_CLIENT_ID=<google-drive-web-client-id>.apps.googleusercontent.com
+GOOGLE_DRIVE_CLIENT_SECRET=<google-drive-backend-only-client-secret>
+GOOGLE_DRIVE_REDIRECT_URI=http://localhost:8000/api/auth/google/drive/callback/
+GOOGLE_CALENDAR_CLIENT_ID=<google-calendar-web-client-id>.apps.googleusercontent.com
+GOOGLE_CALENDAR_CLIENT_SECRET=<google-calendar-backend-only-client-secret>
+GOOGLE_CALENDAR_REDIRECT_URI=http://localhost:8000/api/auth/google/calendar/callback/
 GOOGLE_ALLOWED_ISSUERS=accounts.google.com,https://accounts.google.com
 GOOGLE_CLOCK_SKEW_SECONDS=60
 # Required before going live. Ask your institution's Workspace administrator for
 # the exact domain(s); do not guess them.
-GOOGLE_ALLOWED_HOSTED_DOMAINS=youruniversity.edu
+GOOGLE_ALLOWED_HOSTED_DOMAINS=<approved-workspace-domain>
 ```
 
-Administrators can also set the public Google web client ID in **Settings → Google OAuth** or **Settings → Google Calendar**. Both fields update the same value, which is persisted in MongoDB and takes precedence over `GOOGLE_CLIENT_ID` in `backend/.env` for Google sign-in and Calendar authorization. Calendar still requires the matching `GOOGLE_CLIENT_SECRET`, redirect URI, and encryption configuration on the backend. The access policy and (for institutional access) allowed domains remain backend configuration and must still be set; enabling the toggle or entering a client ID alone does not grant access.
+Google Sign-in uses the Google Identity Services ID-token flow and `CUSTOM_GOOGLE_CLIENT_ID`; it does not use a client secret or OAuth redirect callback. `CUSTOM_GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, and the old shared `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` values are not used by the current flows. The sign-in bootstrap response exposes only the Sign-in client ID needed for the popup; protected Admin Settings separately loads each integration's ID into its masked field.
 
-Frontend — `frontend/.env.local` (optional; see `frontend/.env.example`):
+Administrator Settings provides separate masked Client ID fields for Google Sign-in, Drive, and Calendar. Each saved override is scoped to one provider; **Reset to default** restores only that provider's corresponding environment value. Admin overrides are stored as application settings, and each integration's client secret remains backend-only in its existing environment variable. Drive and Calendar overrides are not considered authorization-verified until their own OAuth flow succeeds with the matching provider secret; existing authorizations are retained and may require reconnection when an ID changes.
 
-```dotenv
-VITE_GOOGLE_CLIENT_ID=1234567890-abc.apps.googleusercontent.com
-```
+#### Google Drive attendance report uploads
 
-The client id is public, so it is not a secret and there is no client secret to store. The **backend is the authority**: it decides whether sign-in is available, issues the nonce, and rejects any credential whose audience is not its own `GOOGLE_CLIENT_ID`. Setting only the frontend variable will not enable sign-in.
+The Admin Settings card can enable private uploads of the existing Student and Faculty attendance PDFs to the Google Drive account authorized by the current Admin. The existing PDF preview and download actions remain unchanged. Drive files are created without sharing permissions, and repeated saves of the same report return the existing file instead of creating another. **Reset / Disconnect** disables Drive uploads and removes only the current Admin's stored Drive authorization; it does not affect Calendar authorization. API Health reports Drive as **PENDING** until an Admin connects it, then performs a metadata-only check of app-created reports; missing or revoked authorization is reported as pending or expired, not valid.
 
-After changing either file, **restart both** the backend and the Vite dev server.
+Use the Google Drive OAuth Web client and its matching `GOOGLE_DRIVE_CLIENT_ID`, backend-only `GOOGLE_DRIVE_CLIENT_SECRET`, and `GOOGLE_DRIVE_REDIRECT_URI`. Register the exact full `GOOGLE_DRIVE_REDIRECT_URI` under **Authorized redirect URIs** on the Web client whose ID is in use, including scheme, host, port, path, and trailing slash. The local example is `http://localhost:8000/api/auth/google/drive/callback/`. A `redirect_uri_mismatch` must be fixed in the Google Cloud Console; adding a user as a test user or changing the app's account policy does not fix a URI mismatch. Enable the **Google Drive API** and request only `https://www.googleapis.com/auth/drive.file`.
+
+#### Google Calendar event synchronization
+
+Use the separate Google Calendar OAuth Web client and its matching `GOOGLE_CALENDAR_CLIENT_ID`, backend-only `GOOGLE_CALENDAR_CLIENT_SECRET`, and `GOOGLE_CALENDAR_REDIRECT_URI`. Register the exact redirect URI on that client. Enable the **Google Calendar API** and request only `https://www.googleapis.com/auth/calendar.events`; its Admin-specific encrypted refresh token remains separate from Drive's.
+
+Drive and Calendar callbacks are handled by the same state-aware server flow at separate routes: `/api/auth/google/drive/callback/` and `/api/auth/google/calendar/callback/`. The session state binds each callback to its initiating provider, and each redirect must be registered on that provider’s own OAuth client. The Admin Settings status reports configuration and authorization separately without exposing client secrets.
+
+Never put either server-side provider secret in frontend configuration or Admin Settings. After changing backend environment values, restart the backend to load them.
+
+Set `GOOGLE_CALENDAR_ID` to the ID of the institution's shared Google Calendar. The Admin account authorized by the app must have permission to create and edit events on that calendar. In Google Calendar / Workspace, share the calendar with the intended institutional users or group (for example, the `@buksu.edu.ph` domain); include separately managed Student/Faculty domains if applicable, and grant appropriate viewing access. The app does not change Calendar sharing or make events public. Without an explicit Calendar ID, events remain saved in the app and Calendar sync reports that it is not configured rather than writing to an Admin's private primary calendar. Synced events use the event's app start/end times in `Asia/Manila` and include its venue.
 
 Administrators can also save the public reCAPTCHA site key in **Settings → reCAPTCHA on login**. That persisted value is used by the login page; when it is blank, the frontend falls back to `VITE_RECAPTCHA_SITE_KEY`. The matching `RECAPTCHA_SECRET_KEY` must still be configured on the backend. The Leaflet venue map picker does not require a client ID or API key.
 
-Integration credential fields are masked in the Admin Settings UI. Each integration card has a **Reset … to default** action: Google OAuth, the venue map picker, reCAPTCHA, and Firebase Cloud Messaging reset to disabled, while Google Calendar resets to enabled. Resetting a Google client ID or reCAPTCHA site key removes its saved override so the configured environment value is used instead.
+Admin Settings shows Sign-in, Calendar, and Drive configuration/readiness separately. Credential configuration does not mean authorization is verified: Sign-in stays **PENDING** until a real ID-token flow succeeds, and Calendar/Drive each require their own Admin authorization and provider check. Changing the Sign-in setting does not alter either integration’s credentials. Provider secrets are never shown or saved there. The public reCAPTCHA site key and Firebase browser configuration are also masked in their password-style fields. After saving a key/configuration, Settings runs the matching API Health check and shows its provider result; a **PENDING** result means an actual sign-in, CAPTCHA token, or Admin authorization is still required. The tile-provider key is encrypted at rest but is not used by the current OpenStreetMap tile source, so no provider validation is available for it.
+
+Reset actions are scoped: each Google Client ID field resets only its own override to its corresponding environment default. reCAPTCHA deletes its saved site-key override, disables the login challenge, and lets the frontend use `VITE_RECAPTCHA_SITE_KEY`. Venue map picker reset hides the picker and deletes its unused tile-provider key (there is no configured environment default). Firebase web-configuration reset deletes only its Admin override and restores the frontend `VITE_FIREBASE_*` defaults; the separate Firebase Cloud Messaging reset only disables announcement delivery and preserves browser registrations/configuration. Calendar reset restores its default enabled state without changing its Client ID or authorization. Drive reset disables uploads and removes only the current Admin's Drive authorization; it does not change Calendar. Existing Drive/Calendar authorizations whose originating OAuth client cannot be confirmed are marked for reconnection and their encrypted tokens are retained until reconnection or an explicit disconnect. Each reset refreshes the applicable provider health result.
 
 #### Firebase Cloud Messaging browser notifications
 
 FCM sends a browser push notification to opted-in Students and Faculty when an Admin publishes an announcement. The announcement remains available in the app if push delivery is unconfigured or unavailable. Push requires HTTPS in production (localhost is allowed for development).
 
-1. Create a Firebase project, register a Web app, enable Cloud Messaging, and generate a Web Push certificate key pair (VAPID key).
+1. Create or select one Firebase project, register the Web app in that project, enable Cloud Messaging, and generate a Web Push certificate key pair (VAPID key). Enable **Firebase Cloud Messaging API** in the matching Google Cloud project.
 2. Copy the Web app’s public values into `frontend/.env.local` using the `VITE_FIREBASE_*` names in `frontend/.env.example`, and set `VITE_FIREBASE_VAPID_KEY` to the public VAPID key. Rebuild/restart the frontend after changing these values.
-3. Create a Firebase service account with Firebase Cloud Messaging permissions. Put its JSON credentials in the backend environment variable `FIREBASE_SERVICE_ACCOUNT_JSON` as one-line JSON; keep this credential private and never commit it.
-4. Set `FCM_TOKEN_ENCRYPTION_KEY` in the backend to a separate random value of at least 32 characters. For example, generate one with `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"`. Restart the backend.
+3. Create a Firebase service account in that same project and grant it Firebase Cloud Messaging send permission (for example, **Firebase Cloud Messaging API Admin**). Put its JSON credentials in the backend-only environment variable `FIREBASE_SERVICE_ACCOUNT_JSON` as one-line JSON; keep this credential private and never commit it. The service-account `project_id` must match the Web config `projectId`; Admin Settings reports only whether they match.
+4. Set `FCM_TOKEN_ENCRYPTION_KEY` in the backend to a separate random value of at least 32 characters. For example, generate one with `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"`. Keep it backend-only; never enter it in Admin Settings or frontend configuration. Restart the backend.
 5. In Admin **Settings → Firebase Cloud Messaging**, enable the integration. It is disabled by default; the toggle is unavailable until the backend credentials are configured.
 6. Students and Faculty can opt in or out from their **Announcements** page. Browser tokens are encrypted at rest; announcement delivery is limited to the selected audience. Disabling FCM from Settings pauses delivery without deleting registrations.
+
+API Health authenticates the configured service account and sends an FCM `validate_only` request addressed to a synthetic topic; this validates the FCM endpoint without delivering a notification or using any device token. If the project is not found, confirm the Web config and service account are from the same Firebase project, that it is an active Firebase project, and that **Firebase Cloud Messaging API** is enabled there. Health diagnostics never show project identifiers, service-account fields, access tokens, or provider error bodies.
 
 #### Google access policy (`GOOGLE_ACCESS_POLICY`)
 

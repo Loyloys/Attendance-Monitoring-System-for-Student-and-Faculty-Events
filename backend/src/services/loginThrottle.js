@@ -9,6 +9,12 @@ export async function loginIsLocked(request, identifier) {
   return Boolean(record?.lockedUntil && record.lockedUntil > new Date());
 }
 
+export async function loginLockRemainingSeconds(request, identifier) {
+  const record = await LoginAttempt.findOne({ key: loginKey(request, identifier) }).lean();
+  if (!record?.lockedUntil) return 0;
+  return Math.max(0, Math.ceil((record.lockedUntil.getTime() - Date.now()) / 1_000));
+}
+
 export async function recordLoginFailure(request, identifier) {
   const key = loginKey(request, identifier);
   const now = new Date();

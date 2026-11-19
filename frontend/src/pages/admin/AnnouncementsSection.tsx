@@ -33,14 +33,20 @@ export default function AnnouncementsSection() {
       const delivery = created.notificationDelivery;
       if (!delivery || delivery.status === 'not_configured') {
         setNotice('Announcement was saved for its selected recipients. Push delivery is not configured on the server yet.');
+      } else if (delivery.status === 'disabled') {
+        setNotice('Announcement was saved, but push delivery is disabled in Admin Settings.');
       } else if (delivery.status === 'sent') {
         setNotice(`Announcement was saved and push notifications were sent to ${delivery.sent} browser${delivery.sent === 1 ? '' : 's'}.`);
       } else if (delivery.status === 'partial') {
         setNotice(`Announcement was saved. Push reached ${delivery.sent} browser${delivery.sent === 1 ? '' : 's'}; ${delivery.failed} push delivery attempt${delivery.failed === 1 ? '' : 's'} failed.`);
       } else if (delivery.status === 'failed') {
         setNotice('Announcement was saved, but push delivery failed. Recipients can still read it in Announcements.');
+      } else if (delivery.status === 'no_recipients') {
+        setNotice('Announcement was saved, but no active approved accounts match the selected audience.');
+      } else if (delivery.status === 'no_subscribers') {
+        setNotice('Announcement was saved, but no active approved recipients have registered a browser for push notifications yet.');
       } else {
-        setNotice('Announcement was saved and is available in the app. No subscribed browsers were available for push delivery.');
+        setNotice('Announcement was saved and is available in the app. Push delivery could not be confirmed.');
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Announcement could not be saved.');

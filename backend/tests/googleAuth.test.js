@@ -56,7 +56,7 @@ function withHostedDomains(domains, script) {
     cwd: backendRoot,
     // The POLICY selects which rule runs, so a domain list is only consulted
     // when the policy actually asks for it.
-    env: { ...process.env, GOOGLE_ACCESS_POLICY: 'institutional', GOOGLE_ALLOWED_HOSTED_DOMAINS: domains, GOOGLE_CLIENT_ID: CLIENT_ID },
+    env: { ...process.env, GOOGLE_ACCESS_POLICY: 'institutional', GOOGLE_ALLOWED_HOSTED_DOMAINS: domains, CUSTOM_GOOGLE_CLIENT_ID: CLIENT_ID },
     encoding: 'utf8',
   });
 }
@@ -443,7 +443,7 @@ test('a missing client id leaves the server in a clear unavailable state', () =>
   ].join('\n');
   const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: backendRoot,
-    env: { ...process.env, GOOGLE_CLIENT_ID: '' },
+    env: { ...process.env, CUSTOM_GOOGLE_CLIENT_ID: '' },
     encoding: 'utf8',
   });
   const [configLine, statusLine] = output.trim().split('\n');
@@ -470,7 +470,7 @@ test('the approved Workspace domain list is enforced against the verified hd cla
     import { verifyGoogleCredential, __setGoogleTokenVerifier } from './src/services/googleAuthService.js';
     const now = Math.floor(Date.now() / 1000);
     const nonce = crypto.randomBytes(8).toString('hex');
-    const base = { aud: env.googleClientId, iss: 'https://accounts.google.com', sub: 's1',
+    const base = { aud: env.googleSignInClientId, iss: 'https://accounts.google.com', sub: 's1',
       email: 'someone@gmail.com', email_verified: true, iat: now - 5, exp: now + 600, nonce };
     const results = {};
     for (const [label, hd] of [['approved', 'cot.edu'], ['unapproved', 'evil.example'], ['personal', null]]) {
@@ -565,7 +565,7 @@ test('an empty test list closes the flow instead of allowing every account', () 
       GOOGLE_ACCESS_POLICY: 'development_test',
       GOOGLE_DEV_TEST_EMAILS: '',
       GOOGLE_ALLOWED_HOSTED_DOMAINS: '',
-      GOOGLE_CLIENT_ID: CLIENT_ID,
+      CUSTOM_GOOGLE_CLIENT_ID: CLIENT_ID,
     },
     encoding: 'utf8',
   });
@@ -581,7 +581,7 @@ test('an unconfigured server refuses a credential outright rather than accepting
     import { verifyGoogleCredential, __setGoogleTokenVerifier } from './src/services/googleAuthService.js';
     const now = Math.floor(Date.now() / 1000);
     const nonce = crypto.randomBytes(8).toString('hex');
-    __setGoogleTokenVerifier(async () => ({ aud: env.googleClientId, iss: 'https://accounts.google.com',
+    __setGoogleTokenVerifier(async () => ({ aud: env.googleSignInClientId, iss: 'https://accounts.google.com',
       sub: 's1', email: 'anyone@gmail.com', email_verified: true, iat: now - 5, exp: now + 600, nonce }));
     try { await verifyGoogleCredential('token', { nonce }); console.log('ACCEPTED'); }
     catch (error) { console.log(JSON.stringify({ status: error.status })); }
@@ -593,7 +593,7 @@ test('an unconfigured server refuses a credential outright rather than accepting
       GOOGLE_ACCESS_POLICY: 'off',
       GOOGLE_DEV_TEST_EMAILS: '',
       GOOGLE_ALLOWED_HOSTED_DOMAINS: '',
-      GOOGLE_CLIENT_ID: CLIENT_ID,
+      CUSTOM_GOOGLE_CLIENT_ID: CLIENT_ID,
     },
     encoding: 'utf8',
   });
@@ -612,7 +612,7 @@ test('the selected policy decides, and the presence of a domain list does not ov
     import { googlePublicConfig, verifyGoogleCredential, __setGoogleTokenVerifier } from './src/services/googleAuthService.js';
     const now = Math.floor(Date.now() / 1000);
     const nonce = crypto.randomBytes(8).toString('hex');
-    __setGoogleTokenVerifier(async () => ({ aud: env.googleClientId, iss: 'https://accounts.google.com',
+    __setGoogleTokenVerifier(async () => ({ aud: env.googleSignInClientId, iss: 'https://accounts.google.com',
       sub: 's1', email: 'listed.test.account@gmail.com', email_verified: true, iat: now - 5, exp: now + 600, nonce }));
     try { const id = await verifyGoogleCredential('token', { nonce }); console.log(JSON.stringify({ mode: googlePublicConfig().mode, result: ['accepted', id.hostedDomain] })); }
     catch (error) { console.log(JSON.stringify({ mode: googlePublicConfig().mode, result: ['rejected', error.status, error.code] })); }
@@ -623,7 +623,7 @@ test('the selected policy decides, and the presence of a domain list does not ov
     // policy differs, so any difference in outcome is the policy's doing.
     GOOGLE_ALLOWED_HOSTED_DOMAINS: 'cot.edu',
     GOOGLE_DEV_TEST_EMAILS: 'listed.test.account@gmail.com',
-    GOOGLE_CLIENT_ID: CLIENT_ID,
+    CUSTOM_GOOGLE_CLIENT_ID: CLIENT_ID,
   };
   const asInstitutional = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: backendRoot, env: { ...common, GOOGLE_ACCESS_POLICY: 'institutional' }, encoding: 'utf8',
@@ -659,7 +659,7 @@ test('the private test mode cannot be switched on in production', () => {
       ...process.env,
       NODE_ENV: 'production',
       SESSION_SECRET: 'production-session-secret-with-at-least-32-characters',
-      GOOGLE_CLIENT_ID: CLIENT_ID,
+      CUSTOM_GOOGLE_CLIENT_ID: CLIENT_ID,
       GOOGLE_ACCESS_POLICY: 'development_test',
       GOOGLE_DEV_TEST_EMAILS: 'someone@gmail.com',
     },
@@ -679,7 +679,7 @@ test('the open policy accepts any verified Google account and reports itself hon
     const out = {};
     for (const [label, extra] of [['personal-gmail', {}], ['work-account', { hd: 'some-university.edu' }]]) {
       const nonce = crypto.randomBytes(8).toString('hex');
-      __setGoogleTokenVerifier(async () => ({ aud: env.googleClientId, iss: 'https://accounts.google.com',
+      __setGoogleTokenVerifier(async () => ({ aud: env.googleSignInClientId, iss: 'https://accounts.google.com',
         sub: 's-' + label, email: label + '@mail.test', email_verified: true,
         iat: now - 5, exp: now + 600, nonce, ...extra }));
       try { const id = await verifyGoogleCredential('token', { nonce }); out[label] = ['accepted', id.email]; }
@@ -691,7 +691,7 @@ test('the open policy accepts any verified Google account and reports itself hon
   `;
   const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: backendRoot,
-    env: { ...process.env, GOOGLE_ACCESS_POLICY: 'open', GOOGLE_ALLOWED_HOSTED_DOMAINS: '', GOOGLE_CLIENT_ID: CLIENT_ID },
+    env: { ...process.env, GOOGLE_ACCESS_POLICY: 'open', GOOGLE_ALLOWED_HOSTED_DOMAINS: '', CUSTOM_GOOGLE_CLIENT_ID: CLIENT_ID },
     encoding: 'utf8',
   });
   const parsed = JSON.parse(output.trim().split('\n').pop());
@@ -711,14 +711,14 @@ test('the off policy refuses a valid credential, so open is never reached by acc
     import { googleSignInMode, verifyGoogleCredential, __setGoogleTokenVerifier } from './src/services/googleAuthService.js';
     const now = Math.floor(Date.now() / 1000);
     const nonce = crypto.randomBytes(8).toString('hex');
-    __setGoogleTokenVerifier(async () => ({ aud: env.googleClientId, iss: 'https://accounts.google.com',
+    __setGoogleTokenVerifier(async () => ({ aud: env.googleSignInClientId, iss: 'https://accounts.google.com',
       sub: 's1', email: 'anyone@gmail.com', email_verified: true, iat: now - 5, exp: now + 600, nonce }));
     try { await verifyGoogleCredential('token', { nonce }); console.log('ACCEPTED'); }
     catch (error) { console.log(JSON.stringify({ mode: googleSignInMode(), status: error.status })); }
   `;
   const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: backendRoot,
-    env: { ...process.env, GOOGLE_ACCESS_POLICY: 'off', GOOGLE_ALLOWED_HOSTED_DOMAINS: '', GOOGLE_CLIENT_ID: CLIENT_ID },
+    env: { ...process.env, GOOGLE_ACCESS_POLICY: 'off', GOOGLE_ALLOWED_HOSTED_DOMAINS: '', CUSTOM_GOOGLE_CLIENT_ID: CLIENT_ID },
     encoding: 'utf8',
   });
   const parsed = JSON.parse(output.trim().split('\n').pop());

@@ -11,18 +11,36 @@ import {
 import { ConflictError, NotFoundError, PermissionError, ValidationError } from '../utils/errors.js';
 import { nextNumericId } from '../utils/ids.js';
 import { sha256, stableCaseInsensitive, toLegacyUuid } from '../utils/identifiers.js';
-import { EVENT_AUDIENCES, QR_PREFIX, QUALIFICATION_REASONS } from '../utils/domain.js';
+import { EVENT_AUDIENCES, QR_PREFIX, QUALIFICATION_REASONS, geofenceFor } from '../utils/domain.js';
 import { requiredMinutesFor } from '../utils/attendancePolicy.js';
-import { manilaWallClockToInstant } from '../utils/eventTimeZone.js';
+import { assertEventNameAvailable } from '../utils/eventNamePolicy.js';
+import { manilaDate, manilaWallClockToInstant } from '../utils/eventTimeZone.js';
 import { effectiveEventStatus, eventAllows, isCheckInOpen, isSupervisor, verifyAttendanceLocation } from '../utils/events.js';
 import { polygonValidationError } from '../utils/geofence.js';
 import { serializeAdminEvent, serializeEventContext } from './eventSerializer.js';
 import { recordAudit } from './auditService.js';
+import {
+  assertRevision,
+  saveWithRevision,
+  updateOneWithRevision,
+} from '../utils/optimisticConcurrency.js';
 
 function normalizeEventId(value) {
   const id = toLegacyUuid(value);
   if (!id) throw new ValidationError({ event: 'Event not found.' }, 'Event not found.');
   return id;
+}
+
+async function ensureActiveEventNameAvailable(name, status, excludeId = null) {
+  if (status === 'cancelled') return;
+  const now = new Date();
+  const events = await Event.find({
+    status: 'published',
+    archivedAt: null,
+    endsAt: { $gt: now },
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+  }).select('_id name status archivedAt endsAt').lean();
+  assertEventNameAvailable(name, events, { now, excludeId });
 }
 
 export async function availableEventsForUser(user) {
@@ -421,6 +439,9 @@ function validateWriteValues(data, current = null, partial = false) {
     ? parseLocalDateTime(data.date ?? current.lateCutoff.toISOString().slice(0, 10), data.cutoff ?? current.lateCutoff.toISOString().slice(11, 16))
     : current?.lateCutoff;
   if (!startsAt || !endsAt || !lateCutoff) throw new ValidationError({ date: 'Enter a valid date and time.' });
+  if (!current && data.date < manilaDate(new Date())) {
+    throw new ValidationError({ date: 'New events cannot be scheduled on a past date.' });
+  }
   if (endsAt <= startsAt) throw new ValidationError({ end: 'End time must be later than start time.' });
 
   const values = {
@@ -454,6 +475,12 @@ function validateWriteValues(data, current = null, partial = false) {
     endsAt,
     lateCutoff,
   };
+  if (values.registrationDeadline && (
+    !Number.isFinite(values.registrationDeadline.getTime())
+    || (!current && values.registrationDeadline <= new Date())
+  )) {
+    throw new ValidationError({ registrationDeadline: 'Choose a registration deadline that is in the future.' });
+  }
   if (!values.name || values.name.length > 180) throw new ValidationError({ name: 'Name is required and must not exceed 180 characters.' });
   if (!values.venue || values.venue.length > 180) throw new ValidationError({ venue: 'Venue is required and must not exceed 180 characters.' });
   if (!EVENT_AUDIENCES.includes(values.audience)) throw new ValidationError({ audience: 'Choose a valid audience.' });
@@ -479,6 +506,9 @@ function validateWriteValues(data, current = null, partial = false) {
 
   if (!['circle', 'polygon'].includes(values.geofenceType)) {
     throw new ValidationError({ geofenceType: 'Choose a circular or polygon attendance boundary.' });
+  }
+  if (!current && values.geofenceType === 'polygon') {
+    throw new ValidationError({ geofenceType: 'New events must use a circular attendance boundary.' });
   }
   if (values.geofenceType === 'polygon') {
     const polygon = data.geofencePolygon !== undefined ? data.geofencePolygon : current?.geofencePolygon;
@@ -567,6 +597,15 @@ function validateWriteValues(data, current = null, partial = false) {
     }
   }
 
+  const requiredAttendanceMinutes = values.requiredAttendanceMinutes !== undefined
+    ? values.requiredAttendanceMinutes
+    : current?.requiredAttendanceMinutes;
+  if (requiredAttendanceMinutes && !geofenceFor(values)) {
+    throw new ValidationError({
+      requiredAttendanceMinutes: 'Configure a valid venue boundary before requiring attendance duration.',
+    });
+  }
+
   if (!current || data.date !== undefined || data.start !== undefined || data.end !== undefined) {
     values.checkInOpensAt = new Date(startsAt.getTime() - 30 * 60 * 1_000);
     values.checkInClosesAt = endsAt;
@@ -582,7 +621,9 @@ export async function createEvent(data, organizer) {
   if (eventId) {
     const existing = await Event.findById(eventId);
     if (existing) {
-      Object.assign(existing, validateWriteValues(data, existing, true));
+      const values = validateWriteValues(data, existing, true);
+      await ensureActiveEventNameAvailable(values.name, values.status, existing._id);
+      Object.assign(existing, values);
       await existing.save();
       return existing;
     }
@@ -604,6 +645,7 @@ export async function createEvent(data, organizer) {
     }
   }
 
+  await ensureActiveEventNameAvailable(values.name, values.status, eventId);
   const idToUse = eventId || randomUUID();
   const event = new Event({ ...values, _id: idToUse, organizerId: organizer._id, dataSource: 'managed' });
   try {
@@ -624,9 +666,13 @@ export async function updateEvent(eventId, data, actor = null) {
   const event = await Event.findById(id);
   if (!event) throw new ValidationError({ event: 'Event not found.' }, 'Event not found.');
   if (event.archivedAt) throw new ValidationError({ event: 'An archived event cannot be edited.' });
+  const expectedRevision = data.revision;
+  assertRevision(event, expectedRevision);
   const before = event.toObject();
-  Object.assign(event, validateWriteValues(data, event, true));
-  await event.save();
+  const values = validateWriteValues(data, event, true);
+  await ensureActiveEventNameAvailable(values.name, values.status, event._id);
+  Object.assign(event, values);
+  await saveWithRevision(event, expectedRevision);
   const changedFields = Object.keys(event.toObject()).filter(key => !['_id', 'updatedAt'].includes(key) && String(before[key] ?? '') !== String(event[key] ?? ''));
   if (changedFields.length) await recordAudit({ actor, action: 'event_updated', event, detail: `Updated event fields: ${changedFields.join(', ')}` });
   return event;
@@ -640,7 +686,8 @@ export async function updateEvent(eventId, data, actor = null) {
  * required field could not be cancelled either.
  */
 export async function cancelEvent(event, actor = null) {
-  await Event.updateOne({ _id: event._id }, { $set: { status: 'cancelled' } });
+  await Event.updateOne({ _id: event._id }, { $set: { status: 'cancelled' }, $inc: { revision: 1 } });
+  event.revision = (event.revision || 0) + 1;
   event.status = 'cancelled';
   await recordAudit({ actor, action: 'event_cancelled', event, detail: 'Cancelled event.' });
   return event;
@@ -668,11 +715,16 @@ export async function cancelEvent(event, actor = null) {
  * it owns. Nothing else about the event is rewritten, and an unrelated legacy
  * data gap can never block the administrator from archiving or restoring.
  */
-export async function archiveEvent(event, archivedBy) {
+export async function archiveEvent(event, archivedBy, expectedRevision) {
+  assertRevision(event, expectedRevision);
   if (event.archivedAt) throw new ValidationError({ event: 'This event is already archived.' });
   const archivedAt = new Date();
   const archivedById = archivedBy && archivedBy._id ? String(archivedBy._id) : null;
-  await Event.updateOne({ _id: event._id }, { $set: { archivedAt, archivedBy: archivedById } });
+  await updateOneWithRevision(Event, event._id, expectedRevision, {
+    $set: { archivedAt, archivedBy: archivedById },
+    $inc: { revision: 1 },
+  });
+  event.revision = (event.revision || 0) + 1;
   event.archivedAt = archivedAt;
   event.archivedBy = archivedById;
   await recordAudit({ actor: archivedBy, action: 'event_archived', event, detail: 'Archived event.' });
@@ -684,9 +736,14 @@ export async function archiveEvent(event, archivedBy) {
  *
  * The mirror of `archiveEvent`, and scoped the same way for the same reason.
  */
-export async function restoreEvent(event, actor = null) {
+export async function restoreEvent(event, actor = null, expectedRevision) {
+  assertRevision(event, expectedRevision);
   if (!event.archivedAt) throw new ValidationError({ event: 'This event is not archived.' });
-  await Event.updateOne({ _id: event._id }, { $set: { archivedAt: null, archivedBy: null } });
+  await updateOneWithRevision(Event, event._id, expectedRevision, {
+    $set: { archivedAt: null, archivedBy: null },
+    $inc: { revision: 1 },
+  });
+  event.revision = (event.revision || 0) + 1;
   event.archivedAt = null;
   event.archivedBy = null;
   await recordAudit({ actor, action: 'event_restored', event, detail: 'Restored event from archive.' });
@@ -709,7 +766,7 @@ export async function archiveExpiredEvents(now = new Date()) {
   let archived = 0;
   for (const event of expired) {
     try {
-      await archiveEvent(event, null);
+      await archiveEvent(event, null, Number.isSafeInteger(event.revision) ? event.revision : 0);
       archived += 1;
     } catch {
       // A concurrent archive/restore or a permanent failure for one event must

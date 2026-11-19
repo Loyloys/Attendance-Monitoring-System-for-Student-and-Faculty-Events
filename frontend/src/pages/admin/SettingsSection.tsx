@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { eventApi, type FirebaseWebConfig, type IntegrationProvider, type IntegrationStatus } from '../../data/eventApi';
+import { eventApi, type FirebaseWebConfig, type GoogleClientIdProvider, type IntegrationProvider, type IntegrationStatus } from '../../data/eventApi';
 import { parseFirebaseWebConfig, serializeFirebaseWebConfig } from '../../data/firebaseWebConfig';
 
 const defaultFirebaseWebConfig: FirebaseWebConfig = {
@@ -14,11 +14,96 @@ const defaultFirebaseWebConfig: FirebaseWebConfig = {
 const integrationCards: Array<{ provider: IntegrationProvider; name: string }> = [
   { provider: 'google_oauth', name: 'Google OAuth' },
   { provider: 'google_calendar', name: 'Google Calendar' },
+  { provider: 'google_drive', name: 'Google Drive' },
   { provider: 'firebase_messaging', name: 'Firebase Cloud Messaging' },
   { provider: 'recaptcha', name: 'Google reCAPTCHA' },
   { provider: 'smtp', name: 'SMTP Email' },
   { provider: 'mongodb', name: 'MongoDB' },
 ];
+const googleClientIdProviders: GoogleClientIdProvider[] = ['signin', 'drive', 'calendar'];
+const googleClientIdLabels: Record<GoogleClientIdProvider, string> = {
+  signin: 'Google Sign-in',
+  drive: 'Google Drive',
+  calendar: 'Google Calendar',
+};
+
+function googleClientIdRequestError(error: unknown, fallback: string) {
+  const message = error instanceof Error ? error.message : fallback;
+  return /not found|404/i.test(message)
+    ? 'The running backend does not expose the Client ID settings route. Reload the backend, then retry.'
+    : message;
+}
+
+function GoogleClientIdField({
+  provider,
+  value,
+  source,
+  loading,
+  saving,
+  error,
+  notice,
+  onChange,
+  onSave,
+  onReset,
+  onRetry,
+}: {
+  provider: GoogleClientIdProvider;
+  value: string;
+  source: 'environment' | 'admin' | null;
+  loading: boolean;
+  saving: boolean;
+  error: string;
+  notice: string;
+  onChange: (value: string) => void;
+  onSave: () => void;
+  onReset: () => void;
+  onRetry: () => void;
+}) {
+  const label = googleClientIdLabels[provider];
+  const inputId = `google-${provider}-client-id`;
+  return (
+    <div className="mt-5 border-t border-[#E2E3DF] pt-4">
+      {loading ? <p role="status" className="text-sm text-[#64748B]">Loading {label} Client ID…</p> : <>
+        <label className="block text-sm font-semibold text-[#334155]" htmlFor={inputId}>{label} client ID</label>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <input
+            id={inputId}
+            className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
+            type="password"
+            value={value}
+            onChange={event => onChange(event.target.value)}
+            autoComplete="new-password"
+            spellCheck={false}
+            disabled={saving}
+          />
+          <button
+            type="button"
+            className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:opacity-50"
+            onClick={onSave}
+            disabled={saving}
+          >
+            Save {label} client ID
+          </button>
+        </div>
+        <p className="mt-2 text-xs leading-5 text-[#64748B]">
+          {source === 'admin' ? 'Using a saved Admin override.' : 'Default comes from this provider’s backend environment variable.'}
+          {' '}The field is masked. Client secrets remain backend-only; reset affects only this integration.
+          {provider !== 'signin' && ' A changed ID must be paired with this provider’s backend secret and may require reconnection.'}
+        </p>
+        <button
+          type="button"
+          className="mt-3 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:opacity-50"
+          onClick={onReset}
+          disabled={saving}
+        >
+          Reset {label} client ID to default
+        </button>
+      </>}
+      {error && <p role="alert" className="mt-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{error} <button className="ml-2 font-bold underline" onClick={onRetry}>Retry</button></p>}
+      {notice && <p role="status" className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</p>}
+    </div>
+  );
+}
 
 function integrationBadge(status: IntegrationStatus['status']) {
   if (status === 'VALID') return 'border-emerald-200 bg-emerald-50 text-emerald-800';
@@ -26,6 +111,14 @@ function integrationBadge(status: IntegrationStatus['status']) {
   if (status === 'NOT_CONFIGURED') return 'border-slate-200 bg-slate-50 text-slate-700';
   if (status === 'CONNECTION_ERROR' || status === 'PERMISSION_DENIED') return 'border-orange-200 bg-orange-50 text-orange-800';
   return 'border-rose-200 bg-rose-50 text-rose-800';
+}
+
+function settingsNoticeClass(status?: IntegrationStatus['status'], notice = '') {
+  return notice.toLowerCase().includes('could not be refreshed')
+    || notice.toLowerCase().includes('no provider check')
+    || (status && status !== 'VALID')
+    ? 'border-amber-200 bg-amber-50 text-amber-900'
+    : 'border-emerald-200 bg-emerald-50 text-emerald-800';
 }
 
 export default function SettingsSection() {
@@ -43,8 +136,33 @@ export default function SettingsSection() {
   const emailCodeResolver = useRef<((approved: boolean) => void) | null>(null);
   const [oauthEnabled, setOauthEnabled] = useState(false);
   const [oauthConfigured, setOauthConfigured] = useState(false);
-  const [oauthClientId, setOauthClientId] = useState('');
-  const [calendarClientId, setCalendarClientId] = useState('');
+  const [oauthReady, setOauthReady] = useState(false);
+  const [googleClientIds, setGoogleClientIds] = useState<Record<GoogleClientIdProvider, string>>({
+    signin: '',
+    drive: '',
+    calendar: '',
+  });
+  const [googleClientIdSources, setGoogleClientIdSources] = useState<Record<GoogleClientIdProvider, 'environment' | 'admin' | null>>({
+    signin: null,
+    drive: null,
+    calendar: null,
+  });
+  const [googleClientIdLoading, setGoogleClientIdLoading] = useState<Record<GoogleClientIdProvider, boolean>>({
+    signin: true,
+    drive: true,
+    calendar: true,
+  });
+  const [googleClientIdSaving, setGoogleClientIdSaving] = useState<GoogleClientIdProvider | null>(null);
+  const [googleClientIdErrors, setGoogleClientIdErrors] = useState<Record<GoogleClientIdProvider, string>>({
+    signin: '',
+    drive: '',
+    calendar: '',
+  });
+  const [googleClientIdNotices, setGoogleClientIdNotices] = useState<Record<GoogleClientIdProvider, string>>({
+    signin: '',
+    drive: '',
+    calendar: '',
+  });
   const [recaptchaEnabled, setRecaptchaEnabled] = useState(false);
   const [recaptchaSiteKey, setRecaptchaSiteKey] = useState('');
   const [recaptchaConfigured, setRecaptchaConfigured] = useState(false);
@@ -52,10 +170,18 @@ export default function SettingsSection() {
   const [tileProviderApiKey, setTileProviderApiKey] = useState('');
   const [tileProviderKeyConfigured, setTileProviderKeyConfigured] = useState(false);
   const [calendarConfigured, setCalendarConfigured] = useState(false);
+  const [calendarIdConfigured, setCalendarIdConfigured] = useState(false);
   const [calendarConnected, setCalendarConnected] = useState(false);
+  const [calendarReconnectRequired, setCalendarReconnectRequired] = useState(false);
   const [calendarEnabled, setCalendarEnabled] = useState(true);
   const [calendarSettingAvailable, setCalendarSettingAvailable] = useState(false);
   const [calendarMissing, setCalendarMissing] = useState<string[]>([]);
+  const [driveConfigured, setDriveConfigured] = useState(false);
+  const [driveConnected, setDriveConnected] = useState(false);
+  const [driveReconnectRequired, setDriveReconnectRequired] = useState(false);
+  const [driveEnabled, setDriveEnabled] = useState(false);
+  const [driveSettingAvailable, setDriveSettingAvailable] = useState(false);
+  const [driveMissing, setDriveMissing] = useState<string[]>([]);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushConfigured, setPushConfigured] = useState(false);
   const [pushSettingAvailable, setPushSettingAvailable] = useState(false);
@@ -78,12 +204,14 @@ export default function SettingsSection() {
   const [recaptchaLoading, setRecaptchaLoading] = useState(true);
   const [mapPickerLoading, setMapPickerLoading] = useState(true);
   const [calendarLoading, setCalendarLoading] = useState(true);
+  const [driveLoading, setDriveLoading] = useState(true);
   const [pushLoading, setPushLoading] = useState(true);
 
   const [oauthSaving, setOauthSaving] = useState(false);
   const [recaptchaSaving, setRecaptchaSaving] = useState(false);
   const [mapPickerSaving, setMapPickerSaving] = useState(false);
   const [calendarSaving, setCalendarSaving] = useState(false);
+  const [driveSaving, setDriveSaving] = useState(false);
   const [pushSaving, setPushSaving] = useState(false);
   const [firebaseWebConfigSaving, setFirebaseWebConfigSaving] = useState(false);
 
@@ -95,6 +223,8 @@ export default function SettingsSection() {
   const [mapPickerNotice, setMapPickerNotice] = useState('');
   const [calendarError, setCalendarError] = useState('');
   const [calendarNotice, setCalendarNotice] = useState('');
+  const [driveError, setDriveError] = useState('');
+  const [driveNotice, setDriveNotice] = useState('');
   const [pushError, setPushError] = useState('');
   const [pushNotice, setPushNotice] = useState('');
   const [firebaseWebConfigErrorMessage, setFirebaseWebConfigErrorMessage] = useState('');
@@ -120,6 +250,41 @@ export default function SettingsSection() {
       setIntegrationLoading(false);
     }
   }, []);
+
+  const validateSavedIntegrations = async (providers: IntegrationProvider[]) => {
+    setIntegrationError('');
+    const checkedAt = new Date();
+    const settled = await Promise.allSettled(providers.map(provider => eventApi.validateIntegration(provider)));
+    const statuses = settled.map((result, index): IntegrationStatus => result.status === 'fulfilled'
+      ? result.value
+      : {
+        provider: providers[index],
+        status: 'CONNECTION_ERROR',
+        configured: false,
+        message: 'The provider health check could not be completed after saving the setting.',
+        lastChecked: checkedAt.toISOString(),
+        nextCheck: new Date(checkedAt.getTime() + 60_000).toISOString(),
+        troubleshooting: 'Retry this integration from API Health.',
+      });
+    const failed = settled.some(result => result.status === 'rejected');
+    if (failed) setIntegrationError('One or more provider health checks could not be completed. Retry from API Health.');
+    setIntegrationStatuses(current => ({
+      ...current,
+      ...Object.fromEntries(statuses.map(status => [status.provider, status])),
+    }));
+    const names = new Map(integrationCards.map(card => [card.provider, card.name]));
+    const summary = statuses
+      .map(status => `${names.get(status.provider) || status.provider}: ${status.status} — ${status.message}`)
+      .join(' ');
+    setIntegrationNotice(summary);
+    setIntegrationNoticeTone(statuses.every(status => status.status === 'VALID') ? 'success' : 'warning');
+    return statuses;
+  };
+
+  const savedIntegrationSummary = (statuses: IntegrationStatus[]) => {
+    const names = new Map(integrationCards.map(card => [card.provider, card.name]));
+    return statuses.map(status => `${names.get(status.provider) || status.provider}: ${status.status} — ${status.message}`).join(' ');
+  };
 
   const runIntegrationValidation = async (provider: IntegrationProvider) => {
     setIntegrationValidating(provider);
@@ -298,6 +463,17 @@ export default function SettingsSection() {
     }
   };
 
+  const connectGoogleDrive = async (event: React.MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    try {
+      if (await requestSettingsChangeApproval()) {
+        window.location.assign(eventApi.googleDriveAuthorizeUrl());
+      }
+    } catch (caught) {
+      setDriveError(caught instanceof Error ? caught.message : 'Google Drive connection could not be started.');
+    }
+  };
+
   const firebaseWebConfigReady = (() => {
     try {
       parseFirebaseWebConfig(firebaseWebConfigInput);
@@ -325,16 +501,36 @@ export default function SettingsSection() {
     }
   }, []);
 
+  const loadGoogleDrive = useCallback(async () => {
+    setDriveLoading(true);
+    setDriveError('');
+    try {
+      const status = await eventApi.googleDriveSettings();
+      setDriveConfigured(status.configured);
+      setDriveConnected(status.connected);
+      setDriveReconnectRequired(status.reconnectRequired);
+      setDriveEnabled(status.enabled);
+      setDriveSettingAvailable(status.settingAvailable);
+      setDriveMissing(status.missing);
+    } catch (caught) {
+      setDriveError(caught instanceof Error ? caught.message : 'Google Drive settings could not be loaded.');
+    } finally {
+      setDriveLoading(false);
+    }
+  }, []);
+
   const loadCalendar = useCallback(async () => {
     setCalendarLoading(true);
     setCalendarError('');
     try {
       const status = await eventApi.googleCalendarStatus();
-      setCalendarConfigured(status.configured);
-      setCalendarConnected(status.connected);
+      setCalendarConfigured(status.configured === true);
+      setCalendarIdConfigured(status.calendarIdConfigured);
+      setCalendarConnected(status.connected === true);
+      setCalendarReconnectRequired(status.reconnectRequired === true);
       setCalendarEnabled(status.enabled);
       setCalendarSettingAvailable(status.settingAvailable);
-      setCalendarMissing(status.missing);
+      setCalendarMissing(status.missing ?? []);
     } catch (caught) {
       setCalendarError(caught instanceof Error ? caught.message : 'Google Calendar status could not be loaded.');
     } finally {
@@ -349,9 +545,8 @@ export default function SettingsSection() {
       const [setting, config] = await Promise.all([eventApi.googleOAuthSettings(), eventApi.googleConfig()]);
       if (!setting.available) throw new Error('The persistent setting is unavailable. Google sign-in remains disabled.');
       setOauthEnabled(setting.enabled);
-      setOauthClientId(setting.clientId);
-      setCalendarClientId(setting.clientId);
-      setOauthConfigured(config.configurationAvailable);
+      setOauthConfigured(setting.configured);
+      setOauthReady(config.configurationAvailable);
       return config.configurationAvailable;
     } catch (caught) {
       setOauthError(caught instanceof Error ? caught.message : 'Settings could not be loaded.');
@@ -359,6 +554,28 @@ export default function SettingsSection() {
       setOauthLoading(false);
     }
   }, []);
+
+  const loadGoogleClientId = useCallback(async (provider: GoogleClientIdProvider) => {
+    setGoogleClientIdLoading(previous => ({ ...previous, [provider]: true }));
+    setGoogleClientIdErrors(previous => ({ ...previous, [provider]: '' }));
+    try {
+      const status = await eventApi.googleClientIdSettings(provider);
+      if (!status.available) throw new Error('The saved Client ID setting is unavailable.');
+      setGoogleClientIds(previous => ({ ...previous, [provider]: status.clientId }));
+      setGoogleClientIdSources(previous => ({ ...previous, [provider]: status.source }));
+    } catch (caught) {
+      setGoogleClientIdErrors(previous => ({
+        ...previous,
+        [provider]: googleClientIdRequestError(caught, `${googleClientIdLabels[provider]} Client ID could not be loaded.`),
+      }));
+    } finally {
+      setGoogleClientIdLoading(previous => ({ ...previous, [provider]: false }));
+    }
+  }, []);
+
+  const loadGoogleClientIds = useCallback(async () => {
+    await Promise.all(googleClientIdProviders.map(provider => loadGoogleClientId(provider)));
+  }, [loadGoogleClientId]);
 
   const loadRecaptcha = useCallback(async () => {
     setRecaptchaLoading(true);
@@ -395,12 +612,14 @@ export default function SettingsSection() {
   useEffect(() => {
     if (!settingsUnlocked) return;
     void loadOauth();
+    void loadGoogleClientIds();
     void loadRecaptcha();
     void loadMapPicker();
     void loadCalendar();
+    if (!new URLSearchParams(window.location.search).has('googleDrive')) void loadGoogleDrive();
     void loadPushNotifications();
     void loadIntegrationStatuses();
-  }, [settingsUnlocked, loadOauth, loadRecaptcha, loadMapPicker, loadCalendar, loadPushNotifications, loadIntegrationStatuses]);
+  }, [settingsUnlocked, loadOauth, loadGoogleClientIds, loadRecaptcha, loadMapPicker, loadCalendar, loadGoogleDrive, loadPushNotifications, loadIntegrationStatuses]);
 
   useEffect(() => {
     if (!settingsUnlocked) return undefined;
@@ -420,7 +639,7 @@ export default function SettingsSection() {
     const result = new URLSearchParams(window.location.search).get('googleCalendar');
     if (!result) return;
     setCalendarNotice(result === 'connected'
-      ? 'Google Calendar connected successfully. New and edited events will sync to this Admin calendar.'
+      ? 'Google Calendar connected successfully. New and edited events will sync to the configured institutional calendar.'
       : 'Google Calendar authorization could not be completed. Check the Google OAuth configuration and try again.');
     const cleanUrl = new URL(window.location.href);
     cleanUrl.searchParams.delete('googleCalendar');
@@ -428,26 +647,76 @@ export default function SettingsSection() {
     void loadCalendar();
   }, [settingsUnlocked, loadCalendar]);
 
-  const saveOauth = async (value: boolean, clientId = oauthClientId, reset = false) => {
+  useEffect(() => {
+    if (!settingsUnlocked) return;
+    const result = new URLSearchParams(window.location.search).get('googleDrive');
+    if (!result) return;
+    void loadGoogleDrive();
+    if (result === 'connected') {
+      setDriveError('');
+      setDriveNotice('Google Drive connected. Attendance PDFs can now be saved privately to this Admin’s Drive.');
+    } else {
+      setDriveNotice('');
+      setDriveError('Google Drive authorization could not be completed. Check the Google Cloud Drive API and consent-screen setup, then reconnect.');
+    }
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('googleDrive');
+    window.history.replaceState({}, '', cleanUrl);
+  }, [settingsUnlocked, loadGoogleDrive]);
+
+  const saveOauth = async (value: boolean) => {
     setOauthSaving(true);
     setOauthError('');
     setOauthNotice('');
     try {
       if (!await requestSettingsChangeApproval()) return;
-      const result = await eventApi.updateGoogleOAuthSettings(value, clientId);
+      const result = await eventApi.updateGoogleOAuthSettings(value);
       if (!result.available) throw new Error('The setting could not be confirmed. Google sign-in remains disabled.');
       setOauthEnabled(result.enabled);
       const configured = await loadOauth();
-      setOauthNotice(reset
-        ? 'Google OAuth was reset to defaults. Sign-in is disabled and the client ID falls back to server configuration.'
-        : value && !configured
-          ? 'Saved. Google sign-in remains unavailable until a client ID and access policy are configured.'
-          : `Google OAuth has been ${value ? 'enabled' : 'disabled'} for sign-in and signup.`);
+      const statuses = await validateSavedIntegrations(['google_oauth']);
+      const notice = value && !configured
+        ? 'Saved. Google sign-in remains unavailable until its backend Client ID and access policy are configured.'
+        : `Google sign-in has been ${value ? 'enabled' : 'disabled'} for sign-in and signup.`;
+      setOauthNotice(`${notice} ${savedIntegrationSummary(statuses)}`);
     } catch (caught) {
       setOauthError(caught instanceof Error ? caught.message : 'The setting could not be saved.');
-      await loadOauth();
     } finally {
       setOauthSaving(false);
+    }
+  };
+
+  const saveGoogleClientId = async (provider: GoogleClientIdProvider, reset = false) => {
+    setGoogleClientIdSaving(provider);
+    setGoogleClientIdErrors(previous => ({ ...previous, [provider]: '' }));
+    setGoogleClientIdNotices(previous => ({ ...previous, [provider]: '' }));
+    try {
+      if (!await requestSettingsChangeApproval()) return;
+      const result = reset
+        ? await eventApi.resetGoogleClientId(provider)
+        : await eventApi.updateGoogleClientId(provider, googleClientIds[provider]);
+      if (!result.available) throw new Error('The Client ID setting could not be confirmed.');
+      setGoogleClientIds(previous => ({ ...previous, [provider]: result.clientId }));
+      setGoogleClientIdSources(previous => ({ ...previous, [provider]: result.source }));
+      if (provider === 'signin') await loadOauth();
+      if (provider === 'drive') await loadGoogleDrive();
+      if (provider === 'calendar') await loadCalendar();
+      const label = googleClientIdLabels[provider];
+      setGoogleClientIdNotices(previous => ({
+        ...previous,
+        [provider]: reset
+          ? `${label} Client ID reset to its backend environment default. Existing authorization data was retained.`
+          : provider === 'signin'
+            ? `${label} Client ID saved. A real Google sign-in is required to verify authorization.`
+            : `${label} Client ID saved for this integration only. Its pairing with the backend-only secret must be verified by connecting or reconnecting; existing authorization data was retained.`,
+      }));
+    } catch (caught) {
+      setGoogleClientIdErrors(previous => ({
+        ...previous,
+        [provider]: googleClientIdRequestError(caught, `${googleClientIdLabels[provider]} Client ID could not be saved.`),
+      }));
+    } finally {
+      setGoogleClientIdSaving(null);
     }
   };
 
@@ -462,21 +731,24 @@ export default function SettingsSection() {
       setRecaptchaEnabled(result.enabled);
       const status = await eventApi.recaptchaSettings();
       if (!status.available) throw new Error('The saved reCAPTCHA setting could not be confirmed.');
-      const effectiveSiteKey = status.siteKey?.trim() || import.meta.env.VITE_RECAPTCHA_SITE_KEY || '';
+      const effectiveSiteKey = reset
+        ? status.siteKey?.trim() || import.meta.env.VITE_RECAPTCHA_SITE_KEY || ''
+        : siteKey.trim();
       setRecaptchaSiteKey(effectiveSiteKey);
       setRecaptchaConfigured(status.configured && Boolean(effectiveSiteKey));
+      const statuses = await validateSavedIntegrations(['recaptcha']);
+      const healthSummary = savedIntegrationSummary(statuses);
       if (reset) {
-        setRecaptchaNotice('reCAPTCHA was reset to defaults. Login verification is disabled and the site key falls back to frontend configuration.');
+        setRecaptchaNotice(`reCAPTCHA was reset to defaults. Login verification is disabled and the site key falls back to frontend configuration. ${healthSummary}`);
       } else if (value !== recaptchaEnabled) {
         setRecaptchaNotice(value
-          ? 'reCAPTCHA is now required on password login. Users must complete the checkbox before signing in.'
-          : 'reCAPTCHA is no longer required on password login.');
+          ? `reCAPTCHA is now required on password login. Users must complete the checkbox before signing in. ${healthSummary}`
+          : `reCAPTCHA is no longer required on password login. ${healthSummary}`);
       } else {
-        setRecaptchaNotice('reCAPTCHA site key saved.');
+        setRecaptchaNotice(`reCAPTCHA site key saved. ${healthSummary}`);
       }
     } catch (caught) {
       setRecaptchaError(caught instanceof Error ? caught.message : 'The setting could not be saved.');
-      await loadRecaptcha();
     } finally {
       setRecaptchaSaving(false);
     }
@@ -488,11 +760,17 @@ export default function SettingsSection() {
     setMapPickerNotice('');
     try {
       if (!await requestSettingsChangeApproval()) return;
-      const result = await eventApi.updateMapPickerSettings(value);
+      const result = reset
+        ? await eventApi.updateMapPickerSettings(value, '')
+        : await eventApi.updateMapPickerSettings(value);
       if (!result.available) throw new Error('The setting could not be confirmed. Map picker remains disabled.');
       setMapPickerEnabled(result.enabled);
       if (reset) {
-        setMapPickerNotice('Venue map picker was reset to its default hidden state.');
+        setTileProviderKeyConfigured(result.tileProviderKeyConfigured);
+        setTileProviderApiKey('');
+      }
+      if (reset) {
+        setMapPickerNotice('Venue map picker was reset to its default hidden state and the unused tile-provider key was cleared.');
       } else if (value) {
         setMapPickerNotice('Venue map picker is now shown in the event form.');
       } else {
@@ -515,9 +793,8 @@ export default function SettingsSection() {
       const result = await eventApi.updateMapPickerSettings(mapPickerEnabled, apiKey);
       if (!result.available) throw new Error('The key setting could not be confirmed.');
       setTileProviderKeyConfigured(result.tileProviderKeyConfigured);
-      setTileProviderApiKey('');
       setMapPickerNotice(result.tileProviderKeyConfigured
-        ? 'Tile provider API key saved securely. OpenStreetMap tiles do not use it.'
+        ? 'Tile provider API key saved securely. It is masked in this field, but the current OpenStreetMap tiles do not use it and API Health has no provider check for it.'
         : 'Tile provider API key cleared. OpenStreetMap tiles remain unchanged.');
     } catch (caught) {
       setMapPickerError(caught instanceof Error ? caught.message : 'The tile provider API key could not be saved.');
@@ -535,14 +812,67 @@ export default function SettingsSection() {
       const result = await eventApi.updateGoogleCalendarSettings(value);
       if (!result.available) throw new Error('The setting could not be confirmed. Google Calendar synchronization remains disabled.');
       setCalendarEnabled(result.enabled);
-      setCalendarNotice(value
+      const health = await validateSavedIntegrations(['google_calendar']);
+      const notice = value
         ? 'Google Calendar is enabled. Existing Admin authorization and event synchronization remain available.'
-        : 'Google Calendar is disabled. Existing authorization, tokens, and Calendar events were preserved.');
+        : 'Google Calendar is disabled. Existing authorization, tokens, and Calendar events were preserved.';
+      setCalendarNotice(`${notice} ${savedIntegrationSummary(health)}`);
     } catch (caught) {
       setCalendarError(caught instanceof Error ? caught.message : 'The Google Calendar setting could not be saved.');
       await loadCalendar();
     } finally {
       setCalendarSaving(false);
+    }
+  };
+
+  const saveGoogleDrive = async (value: boolean) => {
+    setDriveSaving(true);
+    setDriveError('');
+    setDriveNotice('');
+    try {
+      if (!await requestSettingsChangeApproval()) return;
+      const status = await eventApi.updateGoogleDriveSettings(value);
+      setDriveConfigured(status.configured);
+      setDriveConnected(status.connected);
+      setDriveReconnectRequired(status.reconnectRequired);
+      setDriveEnabled(status.enabled);
+      setDriveSettingAvailable(status.settingAvailable);
+      setDriveMissing(status.missing);
+      const health = await validateSavedIntegrations(['google_drive']);
+      const notice = value
+        ? 'Google Drive uploads are enabled. Reports remain private in the authorizing Admin’s Drive.'
+        : 'Google Drive uploads are disabled. Existing Drive authorization and Calendar settings are unchanged.';
+      setDriveNotice(`${notice} ${savedIntegrationSummary(health)}`);
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : 'Google Drive settings could not be saved.';
+      await loadGoogleDrive();
+      setDriveError(message);
+    } finally {
+      setDriveSaving(false);
+    }
+  };
+
+  const resetGoogleDrive = async () => {
+    setDriveSaving(true);
+    setDriveError('');
+    setDriveNotice('');
+    try {
+      if (!await requestSettingsChangeApproval()) return;
+      const status = await eventApi.resetGoogleDriveSettings();
+      setDriveConfigured(status.configured);
+      setDriveConnected(status.connected);
+      setDriveReconnectRequired(status.reconnectRequired);
+      setDriveEnabled(status.enabled);
+      setDriveSettingAvailable(status.settingAvailable);
+      setDriveMissing(status.missing);
+      const health = await validateSavedIntegrations(['google_drive']);
+      setDriveNotice(`Google Drive was reset: uploads are disabled and this Admin’s saved Drive authorization was removed. Calendar settings and other Admin accounts were not changed. ${savedIntegrationSummary(health)}`);
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : 'Google Drive could not be reset.';
+      await loadGoogleDrive();
+      setDriveError(message);
+    } finally {
+      setDriveSaving(false);
     }
   };
 
@@ -557,11 +887,17 @@ export default function SettingsSection() {
       setPushEnabled(result.enabled);
       setPushConfigured(result.configured);
       setPushSettingAvailable(result.available);
-      setPushNotice(reset
+      const notice = reset
         ? 'Push notifications were reset to the default disabled state.'
         : value
           ? 'The announcement push-delivery setting is enabled. Actual Firebase delivery is confirmed when an announcement reports successful sends.'
-          : 'Push notifications have been disabled for announcements.');
+          : 'Push notifications have been disabled for announcements.';
+      if (reset) {
+        const health = await validateSavedIntegrations(['firebase_messaging']);
+        setPushNotice(`${notice} ${savedIntegrationSummary(health)}`);
+      } else {
+        setPushNotice(notice);
+      }
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : 'The push notification setting could not be saved.';
       await loadPushNotifications();
@@ -591,7 +927,8 @@ export default function SettingsSection() {
       }
       setFirebaseWebConfigInput(serializeFirebaseWebConfig(result.firebaseWebConfig || config));
       setFirebaseWebConfigConfigured(true);
-      setFirebaseWebConfigNotice('Firebase web configuration saved. Push notification clients will use these values.');
+      const statuses = await validateSavedIntegrations(['firebase_messaging']);
+      setFirebaseWebConfigNotice(`Firebase web configuration saved. ${savedIntegrationSummary(statuses)}`);
     } catch (caught) {
       setFirebaseWebConfigErrorMessage(caught instanceof Error ? caught.message : 'Firebase web configuration could not be saved.');
     } finally {
@@ -611,29 +948,12 @@ export default function SettingsSection() {
       }
       setFirebaseWebConfigInput(serializeFirebaseWebConfig(defaultFirebaseWebConfig));
       setFirebaseWebConfigConfigured(false);
-      setFirebaseWebConfigNotice('Firebase web configuration reset. The frontend environment defaults will be used.');
+      const statuses = await validateSavedIntegrations(['firebase_messaging']);
+      setFirebaseWebConfigNotice(`Firebase web configuration reset. The frontend environment defaults will be used. ${savedIntegrationSummary(statuses)}`);
     } catch (caught) {
       setFirebaseWebConfigErrorMessage(caught instanceof Error ? caught.message : 'Firebase web configuration could not be reset.');
     } finally {
       setFirebaseWebConfigSaving(false);
-    }
-  };
-
-  const saveCalendarClientId = async () => {
-    setCalendarSaving(true);
-    setCalendarError('');
-    setCalendarNotice('');
-    try {
-      if (!await requestSettingsChangeApproval()) return;
-      const result = await eventApi.updateGoogleOAuthSettings(oauthEnabled, calendarClientId);
-      if (!result.available) throw new Error('The Google client ID could not be confirmed.');
-      await Promise.all([loadOauth(), loadCalendar()]);
-      setCalendarNotice('Google Calendar client ID saved. This shared Google client ID is also used for Google sign-in; Calendar still requires the matching server client secret.');
-    } catch (caught) {
-      setCalendarError(caught instanceof Error ? caught.message : 'The Google Calendar client ID could not be saved.');
-      await loadCalendar();
-    } finally {
-      setCalendarSaving(false);
     }
   };
 
@@ -643,16 +963,14 @@ export default function SettingsSection() {
     setCalendarNotice('');
     try {
       if (!await requestSettingsChangeApproval()) return;
-      const clientIdResult = await eventApi.updateGoogleOAuthSettings(oauthEnabled, '');
-      if (!clientIdResult.available) throw new Error('The shared Google client ID could not be reset.');
-      if (!await requestSettingsChangeApproval()) return;
       const calendarResult = await eventApi.updateGoogleCalendarSettings(true);
       if (!calendarResult.available) throw new Error('Google Calendar could not be restored to its default enabled state.');
-      await Promise.all([loadOauth(), loadCalendar()]);
-      setCalendarNotice('Google Calendar was reset to defaults and enabled. Its shared client ID now falls back to server configuration; existing authorization was preserved.');
+      await loadCalendar();
+      const health = await validateSavedIntegrations(['google_calendar']);
+      setCalendarNotice(`Google Calendar was reset to its default enabled state. Its OAuth credentials and Admin authorization were preserved. ${savedIntegrationSummary(health)}`);
     } catch (caught) {
       setCalendarError(caught instanceof Error ? caught.message : 'Google Calendar could not be reset.');
-      await Promise.all([loadOauth(), loadCalendar()]);
+      await loadCalendar();
     } finally {
       setCalendarSaving(false);
     }
@@ -856,81 +1174,57 @@ export default function SettingsSection() {
         : <label className="mt-5 flex items-center gap-3">
           <input type="checkbox" checked={oauthEnabled} disabled={oauthSaving || Boolean(oauthError)} onChange={event => void saveOauth(event.target.checked)} aria-label="Enable Google OAuth" />
           <span className="text-sm font-semibold text-[#334155]">{oauthEnabled ? 'Enabled' : 'Disabled'}</span>
-          {!oauthConfigured && <span className="text-xs text-amber-700">Backend Google OAuth configuration is unavailable.</span>}
+          {!oauthReady && <span className="text-xs text-amber-700">Google Sign-in is not ready.</span>}
         </label>}
-      {!oauthLoading && <>
-        <label className="mt-5 block text-sm font-semibold text-[#334155]" htmlFor="google-oauth-client-id">Google OAuth client ID</label>
-        <div className="mt-2 flex flex-wrap gap-2">
-          <input
-            id="google-oauth-client-id"
-            className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
-            type="password"
-            value={oauthClientId}
-            onChange={event => setOauthClientId(event.target.value)}
-            placeholder="1234567890-abc.apps.googleusercontent.com"
-            autoComplete="new-password"
-            spellCheck={false}
-            disabled={oauthSaving || Boolean(oauthError)}
-          />
-          <button
-            type="button"
-            className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
-            onClick={() => void saveOauth(oauthEnabled)}
-            disabled={oauthSaving || Boolean(oauthError)}
-          >
-            Save client ID
-          </button>
-        </div>
-        <p className="mt-2 text-xs leading-5 text-[#64748B]">This public web client ID is saved for Google sign-in. The backend still requires a valid GOOGLE_ACCESS_POLICY.</p>
-        <button
-          type="button"
-          className="mt-4 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
-          onClick={() => void saveOauth(false, '', true)}
-          disabled={oauthSaving || Boolean(oauthError)}
-        >
-          Reset Google OAuth to default
-        </button>
-      </>}
+      <GoogleClientIdField
+        provider="signin"
+        value={googleClientIds.signin}
+        source={googleClientIdSources.signin}
+        loading={googleClientIdLoading.signin}
+        saving={googleClientIdSaving !== null}
+        error={googleClientIdErrors.signin}
+        notice={googleClientIdNotices.signin}
+        onChange={value => {
+          setGoogleClientIds(previous => ({ ...previous, signin: value }));
+          setGoogleClientIdErrors(previous => ({ ...previous, signin: '' }));
+          setGoogleClientIdNotices(previous => ({ ...previous, signin: '' }));
+        }}
+        onSave={() => void saveGoogleClientId('signin')}
+        onReset={() => void saveGoogleClientId('signin', true)}
+        onRetry={() => void loadGoogleClientId('signin')}
+      />
+      {!oauthLoading && <div className="mt-4 space-y-2 text-xs leading-5 text-[#64748B]">
+        <p>Credential configuration: <strong className={oauthConfigured ? 'text-emerald-700' : 'text-amber-700'}>{oauthConfigured ? 'Configured' : 'Missing CUSTOM_GOOGLE_CLIENT_ID'}</strong></p>
+        <p>Sign-in readiness: <strong className={oauthReady ? 'text-emerald-700' : 'text-amber-700'}>{oauthReady ? 'Ready' : 'Incomplete; check the backend access policy and client ID'}</strong></p>
+        <p>Authorization verification: <strong>{integrationStatuses.google_oauth?.status === 'VALID' ? 'Verified' : 'Not verified'}</strong>. A real Google ID-token sign-in is required to verify the flow.</p>
+        <p>Sign-in uses <code>CUSTOM_GOOGLE_CLIENT_ID</code> by default, provided to the Identity Services popup. This ID-token flow requires no client secret. Drive and Calendar use separate backend-only credentials.</p>
+      </div>}
       {oauthError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{oauthError} <button className="ml-2 font-bold underline" onClick={() => void loadOauth()}>Retry</button></p>}
-      {oauthNotice && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{oauthNotice}</p>}
+      {oauthNotice && <p role="status" className={`mt-4 rounded-lg border p-3 text-sm ${settingsNoticeClass(integrationStatuses.google_oauth?.status, oauthNotice)}`}>{oauthNotice}</p>}
     </div>
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
       <h2 className="font-bold text-[#10203B]">Google Calendar</h2>
-      <p className="mt-1 text-sm leading-6 text-[#64748B]">Connect this Admin account’s Google Calendar so newly saved and edited events are synchronized without creating duplicates.</p>
-      {!oauthLoading && <div className="mt-5">
-        <label className="block text-sm font-semibold text-[#334155]" htmlFor="google-calendar-client-id">Google Calendar client ID</label>
-        <div className="mt-2 flex flex-wrap gap-2">
-          <input
-            id="google-calendar-client-id"
-            className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
-            type="password"
-            value={calendarClientId}
-            onChange={event => setCalendarClientId(event.target.value)}
-            placeholder="1234567890-abc.apps.googleusercontent.com"
-            autoComplete="new-password"
-            spellCheck={false}
-            disabled={calendarLoading || calendarSaving || oauthLoading || oauthSaving || Boolean(oauthError)}
-          />
-          <button
-            type="button"
-            className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
-            onClick={() => void saveCalendarClientId()}
-            disabled={calendarSaving || oauthSaving || Boolean(oauthError)}
-          >
-            Save client ID
-          </button>
-        </div>
-        <p className="mt-2 text-xs leading-5 text-[#64748B]">This is the shared Google client ID. Calendar also requires its matching server-side client secret.</p>
-        <button
-          type="button"
-          className="mt-4 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
-          onClick={() => void resetCalendar()}
-          disabled={calendarLoading || calendarSaving || oauthLoading || oauthSaving || Boolean(oauthError)}
-        >
-          Reset Google Calendar to default
-        </button>
-      </div>}
+      <p className="mt-1 text-sm leading-6 text-[#64748B]">Connect an Admin account with edit access to the institution’s shared Google Calendar. Newly saved and edited events sync there without creating duplicates.</p>
+      <p className="mt-2 text-xs leading-5 text-[#64748B]">Calendar uses its own <code>GOOGLE_CALENDAR_CLIENT_ID</code> default, matching backend-only <code>GOOGLE_CALENDAR_CLIENT_SECRET</code>, and <code>GOOGLE_CALENDAR_REDIRECT_URI</code>. Register the callback path <code>/api/auth/google/calendar/callback/</code> on this client.</p>
+      <GoogleClientIdField
+        provider="calendar"
+        value={googleClientIds.calendar}
+        source={googleClientIdSources.calendar}
+        loading={googleClientIdLoading.calendar}
+        saving={googleClientIdSaving !== null}
+        error={googleClientIdErrors.calendar}
+        notice={googleClientIdNotices.calendar}
+        onChange={value => {
+          setGoogleClientIds(previous => ({ ...previous, calendar: value }));
+          setGoogleClientIdErrors(previous => ({ ...previous, calendar: '' }));
+          setGoogleClientIdNotices(previous => ({ ...previous, calendar: '' }));
+        }}
+        onSave={() => void saveGoogleClientId('calendar')}
+        onReset={() => void saveGoogleClientId('calendar', true)}
+        onRetry={() => void loadGoogleClientId('calendar')}
+      />
+      {!calendarLoading && !calendarIdConfigured && <p role="status" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">Set <code>GOOGLE_CALENDAR_ID</code> in the backend environment to the shared institutional Calendar ID, then restart the backend. Share that calendar with the intended <code>@buksu.edu.ph</code> users or Workspace group; include separately managed Student/Faculty domains if applicable. Until configured, events remain in the app and are not synced to an Admin’s private calendar.</p>}
       {calendarLoading ? <p role="status" className="mt-4 text-sm text-[#64748B]">Checking Calendar connection…</p>
         : <div className="mt-5 flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-3">
@@ -938,21 +1232,86 @@ export default function SettingsSection() {
             <span className="text-sm font-semibold text-[#334155]">{calendarEnabled ? 'Enabled' : 'Disabled'}</span>
           </label>
           <span className={`text-sm font-semibold ${calendarConnected ? 'text-emerald-700' : 'text-[#334155]'}`}>
-            {calendarConnected ? 'Connected' : 'Not connected'}
+            Authorization: {calendarReconnectRequired ? 'Reconnect required' : integrationStatuses.google_calendar?.status === 'VALID' ? 'Verified' : calendarConnected ? 'Connected, not verified' : 'Not connected'}
           </span>
-          {!calendarConfigured && <span className="text-xs text-amber-700">
-            Backend Calendar OAuth configuration is unavailable{calendarMissing.length ? ` (${calendarMissing.join(', ')})` : '.'}
-          </span>}
-          {!calendarConnected && calendarConfigured && <a
+          <span className={`text-xs font-semibold ${calendarConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
+            Credential configuration: {calendarConfigured ? 'Ready' : `Incomplete${calendarMissing.length ? ` (${calendarMissing.join(', ')})` : ''}`}
+          </span>
+          {calendarReconnectRequired && <span className="text-xs font-semibold text-amber-700">Reconnect required</span>}
+          {(!calendarConnected || calendarReconnectRequired) && calendarConfigured && <a
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F]"
             href={eventApi.googleCalendarAuthorizeUrl()}
             onClick={connectGoogleCalendar}
           >
-            Connect Google Calendar
+            {calendarReconnectRequired ? 'Reconnect Google Calendar' : 'Connect Google Calendar'}
           </a>}
         </div>}
+      <button
+        type="button"
+        className="mt-4 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
+        onClick={() => void resetCalendar()}
+        disabled={calendarLoading || calendarSaving}
+      >
+        Reset Google Calendar to default
+      </button>
       {calendarError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{calendarError} <button className="ml-2 font-bold underline" onClick={() => void loadCalendar()}>Retry</button></p>}
-      {calendarNotice && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{calendarNotice}</p>}
+      {calendarNotice && <p role="status" className={`mt-4 rounded-lg border p-3 text-sm ${settingsNoticeClass(integrationStatuses.google_calendar?.status, calendarNotice)}`}>{calendarNotice}</p>}
+    </div>
+
+    <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
+      <h2 className="font-bold text-[#10203B]">Google Drive attendance reports</h2>
+      <p className="mt-1 text-sm leading-6 text-[#64748B]">Allow Admins to save the existing Student and Faculty attendance PDFs privately to the Google Drive account they authorize. Drive uses its own <code>GOOGLE_DRIVE_CLIENT_ID</code> default, matching backend-only <code>GOOGLE_DRIVE_CLIENT_SECRET</code>, and <code>GOOGLE_DRIVE_REDIRECT_URI</code>. Register the exact full redirect URI on the Authorized redirect URIs list for the Web OAuth client whose ID this integration uses. For local development, the configured URI is <code>http://localhost:8000/api/auth/google/drive/callback/</code>; scheme, host, port, path, and trailing slash must match exactly. Google Error 400 <code>redirect_uri_mismatch</code> must be corrected in Google Cloud Console, not by changing the institutional account’s access policy.</p>
+      <GoogleClientIdField
+        provider="drive"
+        value={googleClientIds.drive}
+        source={googleClientIdSources.drive}
+        loading={googleClientIdLoading.drive}
+        saving={googleClientIdSaving !== null}
+        error={googleClientIdErrors.drive}
+        notice={googleClientIdNotices.drive}
+        onChange={value => {
+          setGoogleClientIds(previous => ({ ...previous, drive: value }));
+          setGoogleClientIdErrors(previous => ({ ...previous, drive: '' }));
+          setGoogleClientIdNotices(previous => ({ ...previous, drive: '' }));
+        }}
+        onSave={() => void saveGoogleClientId('drive')}
+        onReset={() => void saveGoogleClientId('drive', true)}
+        onRetry={() => void loadGoogleClientId('drive')}
+      />
+      {driveLoading ? <p role="status" className="mt-4 text-sm text-[#64748B]">Checking Drive connection…</p>
+        : <div className="mt-5 flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-3">
+            <input type="checkbox" checked={driveEnabled} disabled={driveSaving || !driveSettingAvailable || (!driveConfigured && !driveEnabled)} onChange={event => void saveGoogleDrive(event.target.checked)} aria-label="Enable Google Drive report uploads" />
+            <span className="text-sm font-semibold text-[#334155]">{driveEnabled ? 'Enabled' : 'Disabled'}</span>
+          </label>
+          <span className={`text-sm font-semibold ${driveConnected ? 'text-emerald-700' : 'text-[#334155]'}`}>
+            Authorization: {driveReconnectRequired ? 'Reconnect required' : integrationStatuses.google_drive?.status === 'VALID' ? 'Verified' : driveConnected ? 'Connected, not verified' : 'Not connected'}
+          </span>
+          <span className={`text-xs font-semibold ${driveConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
+            Credential configuration: {driveConfigured ? 'Ready' : `Incomplete${driveMissing.length ? ` (${driveMissing.join(', ')})` : ''}`}
+          </span>
+          {driveReconnectRequired && <span className="text-xs font-semibold text-amber-700">Reconnect required</span>}
+          {driveConfigured && <a
+            className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F]"
+            href={eventApi.googleDriveAuthorizeUrl()}
+            onClick={connectGoogleDrive}
+          >
+            {driveConnected || driveReconnectRequired ? 'Reconnect Google Drive' : 'Connect Google Drive'}
+          </a>}
+        </div>}
+      {!driveLoading && <div>
+        <p className="mt-3 text-xs leading-5 text-[#64748B]">Drive authorization requests only the least-privilege <code>drive.file</code> scope. Reset disables Drive uploads and removes only this Admin’s saved Drive authorization; it does not affect Calendar.</p>
+        <button
+          type="button"
+          className="mt-4 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
+          onClick={() => void resetGoogleDrive()}
+          disabled={driveSaving || (!driveEnabled && !driveConnected)}
+        >
+          Reset / Disconnect Google Drive
+        </button>
+      </div>}
+      {driveError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{driveError} <button className="ml-2 font-bold underline" onClick={() => void loadGoogleDrive()}>Retry</button></p>}
+      {driveNotice && <p role="status" className={`mt-4 rounded-lg border p-3 text-sm ${settingsNoticeClass(integrationStatuses.google_drive?.status, driveNotice)}`}>{driveNotice}</p>}
     </div>
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
@@ -975,13 +1334,13 @@ export default function SettingsSection() {
             onChange={event => setRecaptchaSiteKey(event.target.value)}
             autoComplete="new-password"
             spellCheck={false}
-            disabled={recaptchaSaving || Boolean(recaptchaError) || (recaptchaEnabled && !recaptchaSiteKey.trim())}
+            disabled={recaptchaSaving}
           />
           <button
             type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
             onClick={() => void saveRecaptcha(recaptchaEnabled)}
-            disabled={recaptchaSaving || Boolean(recaptchaError)}
+            disabled={recaptchaSaving}
           >
             Save site key
           </button>
@@ -997,7 +1356,7 @@ export default function SettingsSection() {
         </button>
       </div>}
       {recaptchaError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{recaptchaError} <button className="ml-2 font-bold underline" onClick={() => void loadRecaptcha()}>Retry</button></p>}
-      {recaptchaNotice && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{recaptchaNotice}</p>}
+      {recaptchaNotice && <p role="status" className={`mt-4 rounded-lg border p-3 text-sm ${settingsNoticeClass(integrationStatuses.recaptcha?.status, recaptchaNotice)}`}>{recaptchaNotice}</p>}
     </div>
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
@@ -1020,13 +1379,13 @@ export default function SettingsSection() {
             placeholder={tileProviderKeyConfigured ? 'A key is saved; enter a new key to replace it' : 'Enter a key only if your tile provider requires one'}
             autoComplete="new-password"
             spellCheck={false}
-            disabled={mapPickerSaving || Boolean(mapPickerError)}
+            disabled={mapPickerSaving}
           />
           <button
             type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
             onClick={() => void saveTileProviderApiKey()}
-            disabled={mapPickerSaving || Boolean(mapPickerError) || !tileProviderApiKey.trim()}
+            disabled={mapPickerSaving || !tileProviderApiKey.trim()}
           >
             Save tile provider key
           </button>
@@ -1051,7 +1410,7 @@ export default function SettingsSection() {
         Reset venue map picker to default
       </button>}
       {mapPickerError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{mapPickerError} <button className="ml-2 font-bold underline" onClick={() => void loadMapPicker()}>Retry</button></p>}
-      {mapPickerNotice && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{mapPickerNotice}</p>}
+      {mapPickerNotice && <p role="status" className={`mt-4 rounded-lg border p-3 text-sm ${settingsNoticeClass(tileProviderKeyConfigured ? 'PENDING' : undefined, mapPickerNotice)}`}>{mapPickerNotice}</p>}
     </div>
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
@@ -1077,7 +1436,7 @@ export default function SettingsSection() {
           placeholder={'{"apiKey":"...","projectId":"...","messagingSenderId":"...","appId":"...","vapidKey":"..."}'}
           autoComplete="new-password"
           spellCheck={false}
-          disabled={firebaseWebConfigSaving || Boolean(pushError)}
+          disabled={firebaseWebConfigSaving}
         />
         <p className="mt-2 text-xs leading-5 text-[#64748B]">Only public browser configuration is accepted. Never paste Firebase service-account JSON, private keys, or the backend token-encryption key.</p>
         <div className="mt-3 flex flex-wrap gap-2">
@@ -1085,7 +1444,7 @@ export default function SettingsSection() {
             type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
             onClick={() => void saveFirebaseWebConfig()}
-            disabled={firebaseWebConfigSaving || Boolean(pushError)}
+            disabled={firebaseWebConfigSaving}
           >
             Save Firebase web configuration
           </button>
@@ -1093,7 +1452,7 @@ export default function SettingsSection() {
             type="button"
             className="rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
             onClick={() => void resetFirebaseWebConfig()}
-            disabled={firebaseWebConfigSaving || Boolean(pushError)}
+            disabled={firebaseWebConfigSaving}
           >
             Reset Firebase web configuration to default
           </button>
@@ -1113,9 +1472,9 @@ export default function SettingsSection() {
         Reset Firebase Cloud Messaging to default
       </button>}
       {firebaseWebConfigErrorMessage && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{firebaseWebConfigErrorMessage}</p>}
-      {firebaseWebConfigNotice && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{firebaseWebConfigNotice}</p>}
+      {firebaseWebConfigNotice && <p role="status" className={`mt-4 rounded-lg border p-3 text-sm ${settingsNoticeClass(integrationStatuses.firebase_messaging?.status, firebaseWebConfigNotice)}`}>{firebaseWebConfigNotice}</p>}
       {pushError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{pushError} <button className="ml-2 font-bold underline" onClick={() => void loadPushNotifications()}>Retry</button></p>}
-      {pushNotice && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{pushNotice}</p>}
+      {pushNotice && <p role="status" className={`mt-4 rounded-lg border p-3 text-sm ${settingsNoticeClass(integrationStatuses.firebase_messaging?.status, pushNotice)}`}>{pushNotice}</p>}
     </div>
     </section>
     {emailCodeDialog}

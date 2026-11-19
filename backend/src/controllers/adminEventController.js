@@ -8,6 +8,7 @@ import {
 import { archiveEvent, cancelEvent, createEvent, issueEventCertificatesForEvent, restoreEvent, serializeAdminEvents, updateEvent } from '../services/eventService.js';
 import { NotFoundError } from '../utils/errors.js';
 import { syncEventToCalendar } from '../services/googleCalendarService.js';
+import { recordAudit } from '../services/auditService.js';
 
 export async function listRegistrants(request, response) {
   const eventId = request.params.eventId;
@@ -112,7 +113,7 @@ export async function cancel(request, response) {
 export async function archive(request, response) {
   const event = await Event.findById(request.params.eventId);
   if (!event) throw new NotFoundError('Event not found.');
-  await archiveEvent(event, request.user);
+  await archiveEvent(event, request.user, request.body?.revision);
   return response.json((await serializeAdminEvents([event.toObject()]))[0]);
 }
 
@@ -120,6 +121,12 @@ export async function issue(request, response) {
   const event = await Event.findById(request.params.eventId);
   if (!event) throw new NotFoundError('Event not found.');
   const certificates = await issueEventCertificatesForEvent(event._id, request.user._id);
+  await recordAudit({
+    actor: request.user,
+    action: 'event_certificates_issued',
+    event,
+    detail: `Issued or confirmed ${certificates.length} event certificate${certificates.length === 1 ? '' : 's'}.`,
+  });
   return response.json({
     issued: certificates.length,
     certificates: certificates.map((certificate) => ({
@@ -134,7 +141,7 @@ export async function issue(request, response) {
 export async function restore(request, response) {
   const event = await Event.findById(request.params.eventId);
   if (!event) throw new NotFoundError('Event not found.');
-  await restoreEvent(event, request.user);
+  await restoreEvent(event, request.user, request.body?.revision);
   return response.json((await serializeAdminEvents([event.toObject()]))[0]);
 }
 

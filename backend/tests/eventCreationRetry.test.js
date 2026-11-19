@@ -10,8 +10,10 @@ import {
   setup,
   teardown,
 } from './helpers.js';
-import { syncEventToCalendar } from '../src/services/googleCalendarService.js';
 import { encryptSecret } from '../src/utils/secretBox.js';
+
+process.env.GOOGLE_CALENDAR_ID = 'institution-events@group.calendar.google.com';
+const { syncEventToCalendar } = await import('../src/services/googleCalendarService.js');
 
 before(setup);
 after(teardown);
@@ -132,12 +134,15 @@ test('event creation is safe to retry with the same event ID without creating du
   assert.equal(registerResponse.body.registered, true);
 
   // Preserves event-edit behavior
-  const updateResponse = await send(admin, 'patch', `/api/admin/events/${eventId}/`, { venue: 'Main Lab' });
+  const updateResponse = await send(admin, 'patch', `/api/admin/events/${eventId}/`, {
+    venue: 'Main Lab',
+    revision: firstResponse.body.revision,
+  });
   assert.equal(updateResponse.status, 200);
   assert.equal(updateResponse.body.venue, 'Main Lab');
 
   // Preserves archive behavior
-  const archiveResponse = await send(admin, 'post', `/api/admin/events/${eventId}/archive/`);
+  const archiveResponse = await send(admin, 'post', `/api/admin/events/${eventId}/archive/`, { revision: updateResponse.body.revision });
   assert.equal(archiveResponse.status, 200);
 
   const studentEventsAfterArchive = await student.get('/api/events/');

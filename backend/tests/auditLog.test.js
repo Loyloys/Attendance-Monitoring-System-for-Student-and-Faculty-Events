@@ -76,3 +76,80 @@ test('activity log remains admin-only and returns actor and event metadata', asy
   const denied = await studentClient.agent.get('/api/admin/audit-log/');
   assert.equal(denied.status, 403);
 });
+
+test('creating an event as an admin records the actor, event, and time', async () => {
+  const { user: admin } = await createUser({ username: 'ADM001', role: 'admin', name: 'Admin One' });
+  const client = await login('ADM001');
+  const date = new Date(Date.now() + minutes(60 * 24)).toISOString().slice(0, 10);
+
+  const created = await send(client.agent, 'post', '/api/admin/events/', {
+    name: 'Admin-Created Audit Event',
+    description: 'Activity log verification',
+    date,
+    start: '09:00',
+    end: '10:00',
+    cutoff: '09:15',
+    venue: 'Audit Test Hall',
+    audience: 'all',
+    method: 'qr',
+    status: 'published',
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+
+  const entry = await getModels().AuditLog.findOne({
+    action: 'event_created',
+    targetEventId: created.body.id,
+  }).lean();
+  assert.ok(entry);
+  assert.equal(String(entry.actorId), String(admin._id));
+  assert.equal(entry.actorName, 'Admin One');
+  assert.equal(entry.actorRole, 'admin');
+  assert.equal(entry.eventName, 'Admin-Created Audit Event');
+  assert.ok(entry.createdAt instanceof Date);
+
+  const log = await client.agent.get('/api/admin/audit-log/?action=event_created');
+  assert.equal(log.status, 200, JSON.stringify(log.body));
+  assert.ok(log.body.some(activity => activity.eventId === created.body.id && activity.actor === 'Admin One'));
+});
+
+test('sending an announcement is recorded and visible in the activity log', async () => {
+  await createUser({ username: 'ADM001', role: 'admin', name: 'Admin One' });
+  const client = await login('ADM001');
+
+  const response = await send(client.agent, 'post', '/api/admin/announcements/', {
+    title: 'Schedule update',
+    message: 'The event schedule has changed.',
+    audience: 'all',
+  });
+  assert.equal(response.status, 201, JSON.stringify(response.body));
+
+  const entry = await getModels().AuditLog.findOne({ action: 'announcement_created' }).lean();
+  assert.ok(entry);
+  assert.equal(entry.actorName, 'Admin One');
+  assert.match(entry.detail, /Schedule update/);
+  assert.match(entry.detail, /all users/);
+
+  const log = await client.agent.get('/api/admin/audit-log/?action=announcement_created');
+  assert.equal(log.status, 200, JSON.stringify(log.body));
+  assert.equal(log.body[0].actor, 'Admin One');
+});
+
+test('downloading an attendance report records the admin and rejects invalid report types', async () => {
+  const { user } = await createUser({ username: 'ADM001', role: 'admin', name: 'Admin One' });
+  const client = await login('ADM001');
+
+  const invalid = await send(client.agent, 'post', '/api/admin/reports/export-log/', { reportType: 'all' });
+  assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
+  assert.equal(await getModels().AuditLog.countDocuments({ action: 'report_exported' }), 0);
+
+  const exported = await send(client.agent, 'post', '/api/admin/reports/export-log/', { reportType: 'student' });
+  assert.equal(exported.status, 204, JSON.stringify(exported.body));
+
+  const entry = await getModels().AuditLog.findOne({ action: 'report_exported' }).lean();
+  assert.ok(entry);
+  assert.equal(String(entry.actorId), String(user._id));
+  assert.equal(entry.actorName, 'Admin One');
+  assert.equal(entry.actorRole, 'admin');
+  assert.match(entry.detail, /student attendance report/);
+  assert.ok(entry.createdAt instanceof Date);
+});

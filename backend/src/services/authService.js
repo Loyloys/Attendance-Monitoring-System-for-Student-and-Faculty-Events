@@ -2,12 +2,13 @@ import { AuditLog, RevokedIdentifier, User, UserProfile } from '../models/index.
 import { verifyDjangoPassword } from '../utils/passwords.js';
 import { stableCaseInsensitive } from '../utils/identifiers.js';
 import { AppError, ValidationError } from '../utils/errors.js';
-import { clearLoginFailures, loginIsLocked, recordLoginFailure } from './loginThrottle.js';
+import { clearLoginFailures, loginLockRemainingSeconds, recordLoginFailure } from './loginThrottle.js';
 import { serializeAuthUser } from './userSerializer.js';
 import { isApproved } from '../middleware/authentication.js';
 import { recaptchaStatus } from './systemSettingsService.js';
 import { recordAudit } from './auditService.js';
 import { recordIntegrationValidation } from './integrationValidationService.js';
+import { assertRevision, saveWithRevision, withOptionalTransaction } from '../utils/optimisticConcurrency.js';
 
 export async function authenticate(request, body) {
   const identifier = typeof body.identifier === 'string' ? body.identifier.trim() : body.identifier;
@@ -34,9 +35,11 @@ export async function authenticate(request, body) {
     await verifyRecaptchaToken(recaptchaToken);
   }
 
-  if (await loginIsLocked(request, identifier)) {
-    const error = new Error('Too many failed attempts. Try again in 30 seconds.');
+  const retryAfterSeconds = await loginLockRemainingSeconds(request, identifier);
+  if (retryAfterSeconds > 0) {
+    const error = new Error(`Too many failed attempts. Try again in ${retryAfterSeconds} seconds.`);
     error.status = 429;
+    error.retryAfterSeconds = retryAfterSeconds;
     throw error;
   }
 
@@ -92,12 +95,19 @@ export async function authenticate(request, body) {
   }
   await clearLoginFailures(request, identifier);
   user.lastLogin = new Date();
-  await user.save();
+  await User.updateOne({ _id: user._id }, { $set: { lastLogin: user.lastLogin } });
   await recordAudit({ actor: user, action: 'login_succeeded', targetUser: user, detail: 'Signed in with application credentials.' });
   return { ...user.toObject(), profile: profile.toObject() };
 }
 
 export async function updateProfile(user, data) {
+  const [account, profile] = await Promise.all([
+    User.findById(user._id),
+    UserProfile.findOne({ userId: user._id }),
+  ]);
+  if (!account || !profile) throw new AppError(404, 'Account profile not found.');
+  assertRevision(account, data.revision);
+  assertRevision(profile, data.profileRevision);
   // GST001.3/GST012: users must not change their own role, approval status,
   // active status, or other protected fields. Reject explicitly (do not silently
   // ignore) so a caller knows the change was refused.
@@ -135,10 +145,38 @@ export async function updateProfile(user, data) {
   if (updates.profile?.displayName) changedFields.push('name');
   if (Object.hasOwn(updates.profile || {}, 'phone')) changedFields.push('phone');
 
+  const originalProfile = profile.toObject();
   if (Object.hasOwn(updates, 'email')) {
-    await User.updateOne({ _id: user._id }, { $set: { email: updates.email, emailNormalized: updates.email } });
+    account.email = updates.email;
+    account.emailNormalized = updates.email;
   }
-  if (updates.profile) await UserProfile.updateOne({ userId: user._id }, { $set: updates.profile });
+  if (updates.profile) Object.assign(profile, updates.profile);
+  if (Object.keys(updates).length) {
+    const accountRevision = data.revision;
+    const profileRevision = data.profileRevision;
+    await withOptionalTransaction(
+      async (session) => {
+        await saveWithRevision(account, accountRevision, { session });
+        await saveWithRevision(profile, profileRevision, { session });
+      },
+      async () => {
+        await saveWithRevision(profile, profileRevision);
+        try {
+          await saveWithRevision(account, accountRevision);
+        } catch (error) {
+          try {
+            const currentRevision = profile.revision;
+            profile.set(originalProfile);
+            profile.revision = currentRevision;
+            await profile.save();
+          } catch {
+            throw new AppError(503, 'The profile update could not be completed safely. Reload the page and verify the current details.');
+          }
+          throw error;
+        }
+      },
+    );
+  }
   if (changedFields.length) {
     await AuditLog.create({
       actorId: user._id,
@@ -165,7 +203,7 @@ async function verifyRecaptchaToken(token) {
       signal: AbortSignal.timeout(8_000),
     });
     if (!response.ok) {
-      recordIntegrationValidation('recaptcha', {
+      await recordIntegrationValidation('recaptcha', {
         status: 'CONNECTION_ERROR',
         configured: true,
         message: 'Google reCAPTCHA could not be reached to verify the login token.',
@@ -177,14 +215,14 @@ async function verifyRecaptchaToken(token) {
     if (!result.success) {
       const errorCodes = Array.isArray(result['error-codes']) ? result['error-codes'] : [];
       if (errorCodes.includes('invalid-input-secret') || errorCodes.includes('bad-request')) {
-        recordIntegrationValidation('recaptcha', {
+        await recordIntegrationValidation('recaptcha', {
           status: 'INVALID',
           configured: true,
           message: 'Google rejected the configured reCAPTCHA secret key.',
           troubleshooting: 'Check RECAPTCHA_SECRET_KEY and confirm it belongs to the configured site key.',
         });
       } else if (errorCodes.includes('missing-input-secret')) {
-        recordIntegrationValidation('recaptcha', {
+        await recordIntegrationValidation('recaptcha', {
           status: 'NOT_CONFIGURED',
           configured: false,
           message: 'The backend reCAPTCHA secret key is missing.',
@@ -193,7 +231,7 @@ async function verifyRecaptchaToken(token) {
       }
       throw new ValidationError({ detail: 'reCAPTCHA verification failed. Please try again.' });
     }
-    recordIntegrationValidation('recaptcha', {
+    await recordIntegrationValidation('recaptcha', {
       status: 'VALID',
       configured: true,
       message: 'Google verified a real user-submitted reCAPTCHA token.',
@@ -201,7 +239,7 @@ async function verifyRecaptchaToken(token) {
     });
   } catch (error) {
     if (error instanceof AppError) throw error;
-    recordIntegrationValidation('recaptcha', {
+    await recordIntegrationValidation('recaptcha', {
       status: 'CONNECTION_ERROR',
       configured: true,
       message: 'Google reCAPTCHA could not be reached to verify the login token.',

@@ -42,7 +42,7 @@ const eventAttendanceSchema = new mongoose.Schema({
   qualification: { type: String, enum: ATTENDANCE_QUALIFICATIONS, default: null },
   qualificationReason: { type: String, default: null },
   /** Required verified minutes for this event; null when none is configured. */
-  requiredAttendanceMinutes: { type: Number, default: null, min: 1, max: 600 },
+  requiredAttendanceMinutes: { type: Number, default: null, min: 1, max: 24 * 60 },
   /** Server-owned verified in-zone seconds, mirrored from the tracking session. */
   verifiedSeconds: { type: Number, default: 0, min: 0 },
   /** inside | outside | null - the most recent location verdict. */
@@ -60,7 +60,7 @@ const eventAttendanceSchema = new mongoose.Schema({
    */
   manualOverride: { type: Boolean, default: false },
   manualOverrideAt: { type: Date, default: null },
-}, { versionKey: false });
+}, { versionKey: 'revision', optimisticConcurrency: true });
 
 eventAttendanceSchema.index({ eventId: 1, attendeeId: 1 }, { unique: true, name: 'unique_event_attendance' });
 eventAttendanceSchema.index({ recordedAt: -1 });

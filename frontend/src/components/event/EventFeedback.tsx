@@ -8,7 +8,8 @@ interface Props {
 }
 
 export default function EventFeedback({ events, onSubmit }: Props) {
-  const attended = events.filter(event => event.attendance_status === 'present' || event.attendance_status === 'late');
+  const attended = events.filter(event => event.status !== 'cancelled'
+    && (event.attendance_status === 'present' || event.attendance_status === 'late'));
   const [eventId, setEventId] = useState(attended.find(event => !event.feedback_submitted)?.id || '');
   const [rating, setRating] = useState(5);
   const [comments, setComments] = useState('');

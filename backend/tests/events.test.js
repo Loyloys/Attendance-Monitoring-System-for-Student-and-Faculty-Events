@@ -1,6 +1,7 @@
 import test, { after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { atVenue, createEvent, createUser, csrfToken, getModels, login, nextId, request, reset, send, setup, teardown } from './helpers.js';
+import { manilaDate } from '../src/utils/eventTimeZone.js';
 
 before(setup);
 after(teardown);
@@ -40,6 +41,31 @@ test('keeps events audience-filtered and supports administrator event CRUD', asy
   });
   assert.equal(missingCutoff.status, 400);
   assert.equal(missingCutoff.body.cutoff, 'This field is required.');
+});
+
+test('rejects creating events dated before today in Manila time', async () => {
+  await createUser({ username: 'ADM001', role: 'admin' });
+  const { agent } = await login('ADM001');
+  const yesterday = new Date(`${manilaDate(new Date())}T00:00:00.000Z`);
+  yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+  const pastDate = yesterday.toISOString().slice(0, 10);
+
+  const response = await send(agent, 'post', '/api/admin/events/', {
+    name: 'Past Date Event',
+    description: 'Should not be created',
+    date: pastDate,
+    start: '09:00',
+    end: '10:00',
+    cutoff: '09:15',
+    venue: 'Test Hall',
+    audience: 'all',
+    method: 'qr',
+    status: 'published',
+  });
+
+  assert.equal(response.status, 400, JSON.stringify(response.body));
+  assert.match(response.body.date, /past date/i);
+  assert.equal(await getModels().Event.countDocuments({ name: 'Past Date Event' }), 0);
 });
 
 /**
@@ -237,6 +263,40 @@ test('feedback requires attendance and remains one response per user and event',
   });
   assert.equal((await send(agent, 'post', `/api/events/${event._id}/feedback/`, { rating: 5, comments: 'Useful' })).status, 201);
   assert.equal((await send(agent, 'post', `/api/events/${event._id}/feedback/`, { rating: 4 })).status, 409);
+});
+
+test('student and faculty can submit feedback for an attended completed archived event', async () => {
+  const organizer = await createUser({ username: 'FAC001', role: 'faculty' });
+  const student = await createUser({ username: 'STU001', role: 'student' });
+  const faculty = await createUser({ username: 'FAC002', role: 'faculty' });
+  const event = await createEvent(organizer.user, {
+    startsAt: new Date(Date.now() - 3_600_000),
+    endsAt: new Date(Date.now() - 1_800_000),
+    archivedAt: new Date(),
+  });
+  const EventAttendance = getModels().EventAttendance;
+  for (const attendee of [student.user, faculty.user]) {
+    await EventAttendance.create({
+      _id: await (await import('../src/utils/ids.js')).nextNumericId('eventAttendance'),
+      eventId: event._id,
+      attendeeId: attendee._id,
+      status: 'present',
+      method: 'qr',
+      recordedAt: new Date(),
+    });
+  }
+
+  for (const accountId of ['STU001', 'FAC002']) {
+    const { agent } = await login(accountId);
+    const archivedEvents = await agent.get('/api/events/archived/');
+    assert.equal(archivedEvents.status, 200);
+    assert.equal(archivedEvents.body.length, 1);
+    assert.equal(archivedEvents.body[0].status, 'completed');
+    assert.equal(archivedEvents.body[0].attendance_status, 'present');
+    assert.equal(archivedEvents.body[0].feedback_submitted, false);
+    const response = await send(agent, 'post', `/api/events/${event._id}/feedback/`, { rating: 5, comments: 'Great event' });
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+  }
 });
 
 test('enforces role isolation and faculty assignment scope', async () => {

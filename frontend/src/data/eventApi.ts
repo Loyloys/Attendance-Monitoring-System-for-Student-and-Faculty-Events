@@ -29,10 +29,13 @@ export type AdminAuditEntry = {
 export type IntegrationProvider =
   | 'google_oauth'
   | 'google_calendar'
+  | 'google_drive'
   | 'firebase_messaging'
   | 'recaptcha'
   | 'smtp'
   | 'mongodb';
+
+export type GoogleClientIdProvider = 'signin' | 'drive' | 'calendar';
 
 export type IntegrationValidationStatus =
   | 'NOT_CONFIGURED'
@@ -112,6 +115,22 @@ export interface EventQrStatus {
   checkInClosesAt?: string;
 }
 
+export type GoogleDriveStatus = {
+  enabled: boolean;
+  settingAvailable: boolean;
+  configured: boolean;
+  connected: boolean;
+  reconnectRequired: boolean;
+  missing: string[];
+};
+
+export type GoogleDriveFile = {
+  id: string;
+  name: string;
+  webViewLink?: string;
+  duplicate: boolean;
+};
+
 /**
  * Outcome of the automatic code issuance that follows creating a QR event.
  *
@@ -144,6 +163,7 @@ export type AdminEventUpdated = AdminEvent & { calendar?: CalendarSync };
 
 export type AdminEventRequest = {
   id?: string;
+  revision?: number;
   name: string;
   description: string;
   date: string;
@@ -175,16 +195,16 @@ export type AdminEventRequest = {
 };
 
 /**
- * A saved venue: a reusable geofence template an Administrator can apply while
- * scheduling an event.
+ * A saved venue: a reusable name for event creation. Its stored coordinates
+ * and attendance-duration suggestion are not copied into new events.
  *
  * The snake_case payload matches the rest of this file's admin surfaces, and
  * `default_required_attendance_minutes` is named "default" throughout so no
  * caller can mistake it for a value the server enforces on an existing event.
- * It is only ever a starting value for the form field.
  */
 export type SavedVenue = {
   id: string;
+  revision: number;
   name: string;
   /** Free text, shown next to the venue so approximate coordinates stay labelled as such. */
   note: string;
@@ -226,6 +246,7 @@ export type GooglePrefill = { name: string; email: string; picture: string };
 /** A pending/approved/rejected signup request, as the admin review screen sees it. */
 export type AdminSignupRequest = {
   id: string;
+  revision: number;
   provider: 'google' | 'email';
   emailVerified: boolean;
   googleEmail: string;
@@ -261,12 +282,13 @@ let pending: Promise<EnvironmentInfo> | null = null;
 /**
  * The environment banner and the CSRF cookie name both come from the server,
  * because both are properties of the backend instance the proxy happens to be
- * pointing at. Fetched once and cached for the life of the page.
+ * pointing at. Successful results are cached; failures remain retryable because
+ * the backend may only be restarting.
  */
 export function loadEnvironment(): Promise<EnvironmentInfo> {
   if (current) return Promise.resolve(current);
   if (pending) return pending;
-  pending = fetch('/api/health/', { credentials: 'include' })
+  const request = fetch('/api/health/', { credentials: 'include' })
     .then((response) => (response.ok ? response.json() : Promise.reject(new Error('unreachable'))))
     .then((payload: Partial<EnvironmentInfo>) => {
       current = {
@@ -277,10 +299,13 @@ export function loadEnvironment(): Promise<EnvironmentInfo> {
       return current;
     })
     .catch(() => {
-      current = UNKNOWN;
-      return current;
+      return current ?? UNKNOWN;
     });
-  return pending;
+  const trackedRequest = request.finally(() => {
+    if (pending === trackedRequest) pending = null;
+  });
+  pending = trackedRequest;
+  return trackedRequest;
 }
 
 /** Synchronous view, for code paths that cannot await (cookie reads, render). */
@@ -404,6 +429,22 @@ async function ensureCsrfToken() {
   return csrfToken;
 }
 
+const SAFE_REQUEST_RETRY_DELAYS = [250, 750];
+
+async function fetchWithTransientRetry(url: string, init: RequestInit, retryable: boolean) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const response = await fetch(url, init);
+      if (!retryable || response.status < 500 || attempt >= SAFE_REQUEST_RETRY_DELAYS.length) {
+        return response;
+      }
+    } catch (error) {
+      if (!retryable || attempt >= SAFE_REQUEST_RETRY_DELAYS.length) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, SAFE_REQUEST_RETRY_DELAYS[attempt]));
+  }
+}
+
 function requestErrorMessage(path: string, status: number) {
   if (status !== 403) return 'The request could not be completed.';
   if (path === '/auth/login/') {
@@ -420,7 +461,11 @@ async function requestJson<T>(path: string, init: RequestInit = {}, allowCsrfRet
   if (unsafe) {
     headers.set('X-CSRFToken', await ensureCsrfToken());
   }
-  const response = await fetch(`${API_ROOT}${path}`, { ...init, headers, credentials: 'include' });
+  const response = await fetchWithTransientRetry(
+    `${API_ROOT}${path}`,
+    { ...init, headers, credentials: 'include' },
+    ['GET', 'HEAD', 'OPTIONS'].includes(method),
+  );
   syncCsrfCookie();
   const payload = response.status === 204 ? undefined : await response.json().catch(() => undefined);
   if (!response.ok) {
@@ -521,16 +566,16 @@ export const eventApi = {
   adminSignupRequests(status: 'pending' | 'approved' | 'rejected' = 'pending') {
     return requestJson<AdminSignupRequest[]>(`/admin/signup-requests/?status=${status}`);
   },
-  async approveSignupRequest(id: string, values: { accountId: string; department: string; role?: string }) {
+  async approveSignupRequest(id: string, values: { accountId: string; department: string; role?: string; revision: number }) {
     return requestJson<{ id: string; passwordSetup?: 'sent' | 'failed' | 'pending' }>(`/admin/signup-requests/${encodeURIComponent(id)}/approve/`, {
       method: 'POST',
       body: JSON.stringify(values),
     });
   },
-  async rejectSignupRequest(id: string) {
+  async rejectSignupRequest(id: string, revision: number) {
     return requestJson<{ id: string; status: string }>(`/admin/signup-requests/${encodeURIComponent(id)}/reject/`, {
       method: 'POST',
-      body: '{}',
+      body: JSON.stringify({ revision }),
     });
   },
   async resendSignupPasswordSetup(id: string) {
@@ -580,13 +625,30 @@ export const eventApi = {
     });
   },
   googleOAuthSettings() {
-    return requestJson<{ enabled: boolean; available: boolean; clientId: string }>('/admin/settings/google-oauth/');
+    return requestJson<{ enabled: boolean; available: boolean; configured: boolean }>('/admin/settings/google-oauth/');
   },
-  async updateGoogleOAuthSettings(enabled: boolean, clientId?: string) {
+  async updateGoogleOAuthSettings(enabled: boolean) {
     return requestJson<{ enabled: boolean; available: boolean }>('/admin/settings/google-oauth/', {
       method: 'PUT',
-      body: JSON.stringify({ enabled, ...(clientId === undefined ? {} : { clientId }) }),
+      body: JSON.stringify({ enabled }),
     });
+  },
+  googleClientIdSettings(provider: GoogleClientIdProvider) {
+    return requestJson<{ provider: GoogleClientIdProvider; clientId: string; available: boolean; source: 'environment' | 'admin'; overridden: boolean }>(
+      `/admin/settings/google-client-id/${provider}/`,
+    );
+  },
+  updateGoogleClientId(provider: GoogleClientIdProvider, clientId: string) {
+    return requestJson<{ provider: GoogleClientIdProvider; clientId: string; available: boolean; source: 'environment' | 'admin'; overridden: boolean }>(
+      `/admin/settings/google-client-id/${provider}/`,
+      { method: 'PUT', body: JSON.stringify({ clientId }) },
+    );
+  },
+  resetGoogleClientId(provider: GoogleClientIdProvider) {
+    return requestJson<{ provider: GoogleClientIdProvider; clientId: string; available: boolean; source: 'environment' | 'admin'; overridden: boolean }>(
+      `/admin/settings/google-client-id/${provider}/`,
+      { method: 'DELETE' },
+    );
   },
   async recaptchaSettings() {
     return requestJson<{ enabled: boolean; available: boolean; configured: boolean; siteKey?: string }>('/admin/settings/recaptcha/');
@@ -601,7 +663,15 @@ export const eventApi = {
     return requestJson<{ enabled: boolean; available: boolean; tileProviderKeyConfigured: boolean }>('/admin/settings/map-picker/');
   },
   async googleCalendarStatus() {
-    return requestJson<{ configured: boolean; connected: boolean; enabled: boolean; settingAvailable: boolean; missing: string[] }>('/auth/google/calendar/status/');
+    return requestJson<{
+      enabled: boolean;
+      settingAvailable: boolean;
+      calendarIdConfigured: boolean;
+      configured?: boolean;
+      connected?: boolean;
+      reconnectRequired?: boolean;
+      missing?: string[];
+    }>('/auth/google/calendar/status/');
   },
   async googleCalendarSettings() {
     return requestJson<{ enabled: boolean; available: boolean }>('/admin/settings/google-calendar/');
@@ -614,6 +684,37 @@ export const eventApi = {
   },
   googleCalendarAuthorizeUrl() {
     return `${API_ROOT}/auth/google/calendar/authorize/`;
+  },
+  async googleDriveStatus() {
+    return requestJson<GoogleDriveStatus>('/auth/google/drive/status/');
+  },
+  async googleDriveSettings() {
+    return requestJson<GoogleDriveStatus>('/admin/settings/google-drive/');
+  },
+  async updateGoogleDriveSettings(enabled: boolean) {
+    return requestJson<GoogleDriveStatus>('/admin/settings/google-drive/', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    });
+  },
+  async resetGoogleDriveSettings() {
+    return requestJson<GoogleDriveStatus>('/admin/settings/google-drive/reset/', {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+  googleDriveAuthorizeUrl() {
+    return `${API_ROOT}/auth/google/drive/authorize/`;
+  },
+  async saveAttendanceReportToDrive(reportType: 'student' | 'faculty', filename: string, pdf: Blob) {
+    return requestJson<GoogleDriveFile>(`/admin/reports/google-drive/${reportType}/`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/pdf',
+        'X-Report-Filename': filename,
+      },
+      body: pdf,
+    });
   },
   async updateMapPickerSettings(enabled: boolean, tileProviderApiKey?: string) {
     return requestJson<{ enabled: boolean; available: boolean; tileProviderKeyConfigured: boolean }>('/admin/settings/map-picker/', {
@@ -672,7 +773,7 @@ export const eventApi = {
       body: JSON.stringify({ credential }),
     });
   },
-  async updateProfile(values: { name: string; email: string; phone: string }) {
+  async updateProfile(values: { name: string; email: string; phone: string; revision: number; profileRevision: number }) {
     return requestJson<AuthUser>('/profile/', {
       method: 'PATCH',
       body: JSON.stringify(values),
@@ -701,24 +802,22 @@ export const eventApi = {
       method: 'POST',
     });
   },
-  async archiveAdminEvent(id: string) {
+  async archiveAdminEvent(id: string, revision: number) {
     return requestJson<AdminEvent>(`/admin/events/${encodeURIComponent(id)}/archive/`, {
       method: 'POST',
+      body: JSON.stringify({ revision }),
     });
   },
-  async restoreAdminEvent(id: string) {
+  async restoreAdminEvent(id: string, revision: number) {
     return requestJson<AdminEvent>(`/admin/events/${encodeURIComponent(id)}/restore/`, {
       method: 'POST',
+      body: JSON.stringify({ revision }),
     });
   },
   async adminArchivedEvents() {
     return requestJson<AdminEvent[]>(`/admin/archive/`);
   },
-  /**
-   * Saved venues are read for the create/edit event form only. Applying one is
-   * a pure front-end copy into the form fields - the event stores its own
-   * numbers, so later edits to a saved venue never reach an existing event.
-   */
+  /** Saved venues are administrator-only name templates for event creation. */
   savedVenues() {
     return requestJson<SavedVenue[]>('/admin/venues/');
   },
@@ -726,6 +825,12 @@ export const eventApi = {
     return requestJson<SavedVenue>('/admin/venues/', {
       method: 'POST',
       body: JSON.stringify(values),
+    });
+  },
+  deleteSavedVenue(id: string, revision: number) {
+    return requestJson<SavedVenue>(`/admin/venues/${encodeURIComponent(id)}/`, {
+      method: 'DELETE',
+      body: JSON.stringify({ revision }),
     });
   },
   /**
@@ -748,26 +853,35 @@ export const eventApi = {
   adminState() {
     return requestJson<AdminState>('/admin/state/');
   },
-  async createAdminUser(values: Omit<AdminUserAccount, 'createdAt' | 'status' | 'approvalStatus' | 'signedUpViaGoogle'>) {
+  async createAdminUser(values: Omit<AdminUserAccount, 'createdAt' | 'status' | 'approvalStatus' | 'signedUpViaGoogle' | 'revision' | 'profileRevision'>) {
     return requestJson<AdminUserAccount>('/admin/users/', {
       method: 'POST',
       body: JSON.stringify({ ...values, password: values.passwordHash }),
     });
   },
-  async updateAdminUser(id: string, values: Partial<Omit<AdminUserAccount, 'status' | 'approvalStatus'>> & { password?: string }) {
+  async updateAdminUser(id: string, values: Partial<Omit<AdminUserAccount, 'status' | 'approvalStatus'>> & { password?: string; revision: number; profileRevision: number }) {
     return requestJson<AdminUserAccount>(`/admin/users/${encodeURIComponent(id)}/`, {
       method: 'PATCH',
       body: JSON.stringify(values),
     });
   },
-  async deleteAdminUser(id: string) {
-    await requestJson<void>(`/admin/users/${encodeURIComponent(id)}/`, { method: 'DELETE' });
+  async deleteAdminUser(id: string, revision: number) {
+    await requestJson<void>(`/admin/users/${encodeURIComponent(id)}/`, {
+      method: 'DELETE',
+      body: JSON.stringify({ revision }),
+    });
   },
-  archiveAdminUser(id: string) {
-    return requestJson<AdminUserAccount>(`/admin/users/${encodeURIComponent(id)}/archive/`, { method: 'POST' });
+  archiveAdminUser(id: string, revision: number) {
+    return requestJson<AdminUserAccount>(`/admin/users/${encodeURIComponent(id)}/archive/`, {
+      method: 'POST',
+      body: JSON.stringify({ revision }),
+    });
   },
-  restoreAdminUser(id: string) {
-    return requestJson<AdminUserAccount>(`/admin/users/${encodeURIComponent(id)}/restore/`, { method: 'POST' });
+  restoreAdminUser(id: string, revision: number) {
+    return requestJson<AdminUserAccount>(`/admin/users/${encodeURIComponent(id)}/restore/`, {
+      method: 'POST',
+      body: JSON.stringify({ revision }),
+    });
   },
   /** Per-user event registrations. Administrator-only on the server. */
   adminUserRegistrations(id: string) {
@@ -804,23 +918,29 @@ export const eventApi = {
       body: JSON.stringify(values),
     });
   },
-  async updateAdminAttendance(id: string, values: { status: AttendanceStatus; note?: string }) {
+  async updateAdminAttendance(id: string, values: { status: AttendanceStatus; note?: string; revision: number }) {
     return requestJson<AdminAttendanceRecord>(`/admin/attendance/${encodeURIComponent(id)}/`, {
       method: 'PATCH',
       body: JSON.stringify(values),
     });
   },
-  async deleteAdminAttendance(id: string) {
-    await requestJson<void>(`/admin/attendance/${encodeURIComponent(id)}/`, { method: 'DELETE' });
+  async deleteAdminAttendance(id: string, revision: number) {
+    await requestJson<void>(`/admin/attendance/${encodeURIComponent(id)}/`, {
+      method: 'DELETE',
+      body: JSON.stringify({ revision }),
+    });
   },
-  async saveAdminForm(values: Omit<EvaluationForm, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) {
+  async saveAdminForm(values: Omit<EvaluationForm, 'id' | 'createdAt' | 'updatedAt' | 'revision'> & { id?: string; revision?: number }) {
     return requestJson<EvaluationForm>('/admin/forms/', {
       method: 'POST',
       body: JSON.stringify(values),
     });
   },
-  async deleteAdminForm(id: string) {
-    await requestJson<void>(`/admin/forms/${encodeURIComponent(id)}/`, { method: 'DELETE' });
+  async deleteAdminForm(id: string, revision: number) {
+    await requestJson<void>(`/admin/forms/${encodeURIComponent(id)}/`, {
+      method: 'DELETE',
+      body: JSON.stringify({ revision }),
+    });
   },
   managedEvents() {
     return requestJson<EventRecord[]>('/events/managed/');
@@ -929,6 +1049,12 @@ export const eventApi = {
     if (options.actorRole) params.set('actorRole', options.actorRole);
     return requestJson<AdminAuditEntry[]>(`/admin/audit-log/?${params.toString()}`);
   },
+  logAttendanceReportExport(reportType: 'student' | 'faculty') {
+    return requestJson<void>('/admin/reports/export-log/', {
+      method: 'POST',
+      body: JSON.stringify({ reportType }),
+    });
+  },
   adminEventRegistrants(eventId: string) {
     return requestJson<AdminEventRegistrant[]>(`/admin/events/${encodeURIComponent(eventId)}/registrants/`);
   },
@@ -947,7 +1073,7 @@ export type Announcement = {
   createdByName: string;
   createdAt: string;
   notificationDelivery?: {
-    status: 'not_configured' | 'no_recipients' | 'no_subscribers' | 'sent' | 'partial' | 'failed';
+    status: 'not_configured' | 'disabled' | 'no_recipients' | 'no_subscribers' | 'sent' | 'partial' | 'failed';
     sent: number;
     failed: number;
   };

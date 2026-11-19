@@ -3,12 +3,18 @@ import mongoose from 'mongoose';
 import { GoogleAuth, OAuth2Client } from 'google-auth-library';
 import { env } from '../config/env.js';
 import { SystemSetting, User } from '../models/index.js';
-import { decryptSecret, isSecretStorageConfigured } from '../utils/secretBox.js';
+import { decryptSecret } from '../utils/secretBox.js';
+import {
+  createGoogleOAuthClient,
+  googleOAuthConfiguration,
+  GOOGLE_CALENDAR_OAUTH_CALLBACK_PATH,
+  GOOGLE_DRIVE_OAUTH_CALLBACK_PATH,
+} from './googleOAuthService.js';
 import { emailDeliveryStatus, verifyEmailConnection } from './emailService.js';
 import {
   firebaseWebConfigStatus,
   FIREBASE_WEB_CONFIG_SETTING,
-  googleClientIdStatus,
+  googleSignInClientIdStatus,
   googleOAuthStatus,
   recaptchaStatus,
 } from './systemSettingsService.js';
@@ -27,9 +33,16 @@ export const INTEGRATION_STATUSES = Object.freeze([
 const CACHE_TTL_MS = 60_000;
 const VALIDATION_COOLDOWN_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 8_000;
+const DRIVE_HEALTH_QUERY = 'trashed=false';
+const REAL_FLOW_PROVIDERS = new Set(['google_oauth', 'recaptcha']);
+const FLOW_VERIFICATION_SETTINGS = Object.freeze({
+  google_oauth: 'integration_verified_google_oauth',
+  recaptcha: 'integration_verified_recaptcha',
+});
 const PROVIDERS = Object.freeze([
   'google_oauth',
   'google_calendar',
+  'google_drive',
   'firebase_messaging',
   'recaptcha',
   'smtp',
@@ -38,6 +51,7 @@ const PROVIDERS = Object.freeze([
 const cache = new Map();
 const pending = new Map();
 const lastStarted = new Map();
+const generations = new Map();
 
 class ValidationFailure extends Error {
   constructor(status, message, troubleshooting) {
@@ -74,6 +88,13 @@ function validationFailure(error) {
   if (error instanceof ValidationFailure) return error;
   const code = errorCode(error);
   const statusCode = Number(error?.response?.status || error?.responseCode || error?.status);
+  if (code.includes('invalid_client') || code.includes('unauthorized_client')) {
+    return new ValidationFailure(
+      'INVALID',
+      'The provider rejected the OAuth Client ID and secret pairing.',
+      'Ensure this integration’s Client ID is paired with its matching backend-only client secret, then reconnect.',
+    );
+  }
   if (code.includes('invalid_grant') || code.includes('token_expired') || statusCode === 401) {
     return new ValidationFailure('EXPIRED', 'The provider rejected or expired the stored authorization.', 'Reconnect this integration from Administrator Settings.');
   }
@@ -105,6 +126,64 @@ function safeResult(provider, status, configured, message, troubleshooting) {
   return { provider, status, configured, message, troubleshooting };
 }
 
+async function flowVerificationFingerprint(provider) {
+  let configuration;
+  if (provider === 'google_oauth') {
+    const status = await googleSignInClientIdStatus();
+    if (!status.available || !status.clientId) return null;
+    configuration = [status.clientId];
+  } else if (provider === 'recaptcha') {
+    const status = await recaptchaStatus();
+    const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
+    if (!status.available || !status.siteKey || !secretKey) return null;
+    configuration = [status.siteKey, secretKey];
+  } else {
+    return null;
+  }
+  return crypto.createHmac('sha256', env.sessionSecret)
+    .update(JSON.stringify([provider, ...configuration]))
+    .digest('hex');
+}
+
+async function readFlowVerification(provider) {
+  const settingId = FLOW_VERIFICATION_SETTINGS[provider];
+  if (!settingId) return null;
+  const fingerprint = await flowVerificationFingerprint(provider);
+  if (!fingerprint) return null;
+  const setting = await SystemSetting.findById(settingId).lean();
+  const evidence = setting?.value;
+  if (
+    !evidence
+    || evidence.fingerprint !== fingerprint
+    || typeof evidence.verifiedAt !== 'string'
+    || Number.isNaN(Date.parse(evidence.verifiedAt))
+  ) return null;
+  return new Date(evidence.verifiedAt);
+}
+
+async function persistFlowVerification(provider, status, checkedAt) {
+  const settingId = FLOW_VERIFICATION_SETTINGS[provider];
+  if (!settingId) return null;
+  try {
+    if (status === 'VALID') {
+      const fingerprint = await flowVerificationFingerprint(provider);
+      if (!fingerprint) return null;
+      await SystemSetting.findByIdAndUpdate(
+        settingId,
+        { $set: { value: { fingerprint, verifiedAt: checkedAt.toISOString() }, updatedAt: checkedAt } },
+        { upsert: true, new: true, setDefaultsOnInsert: true },
+      );
+      return fingerprint;
+    } else {
+      await SystemSetting.deleteOne({ _id: settingId });
+      return null;
+    }
+  } catch (error) {
+    console.error('Could not persist real integration verification status:', error?.name || 'unknown error');
+    return null;
+  }
+}
+
 async function fetchWithTimeout(url, options = {}) {
   try {
     const response = await fetch(url, {
@@ -121,14 +200,21 @@ async function fetchWithTimeout(url, options = {}) {
 }
 
 async function validateGoogleOAuth() {
-  const { clientId, available } = await googleClientIdStatus();
+  const { clientId, available } = await googleSignInClientIdStatus();
   if (!available) throw new ValidationFailure('CONNECTION_ERROR', 'Google OAuth settings could not be read.', 'Check the MongoDB connection and retry.');
-  if (!clientId) return safeResult('google_oauth', 'NOT_CONFIGURED', false, 'A Google OAuth Client ID is not configured.', 'Set a web Client ID in Administrator Settings or GOOGLE_CLIENT_ID on the backend.');
+  if (!clientId) return safeResult('google_oauth', 'NOT_CONFIGURED', false, 'Google Sign-in is not configured.', 'Set CUSTOM_GOOGLE_CLIENT_ID in the backend environment.');
   if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
     return safeResult('google_oauth', 'INVALID', false, 'The configured Google OAuth Client ID has an invalid format.', 'Use the web application Client ID from the intended Google Cloud project.');
   }
   const setting = await googleOAuthStatus();
   if (!setting.available) throw new ValidationFailure('CONNECTION_ERROR', 'Google OAuth settings could not be read.', 'Check the MongoDB connection and retry.');
+  const verifiedAt = await readFlowVerification('google_oauth');
+  if (verifiedAt) {
+    return withTimes(
+      safeResult('google_oauth', 'VALID', true, 'A real Google sign-in flow was successfully verified.', 'No action required.'),
+      verifiedAt,
+    );
+  }
   return safeResult(
     'google_oauth',
     'PENDING',
@@ -139,22 +225,24 @@ async function validateGoogleOAuth() {
 }
 
 async function validateGoogleCalendar(context = {}) {
-  const { clientId, available } = await googleClientIdStatus();
-  if (!available) throw new ValidationFailure('CONNECTION_ERROR', 'Google OAuth settings could not be read.', 'Check the MongoDB connection and retry.');
-  const missing = [];
-  if (!clientId) missing.push('Google Client ID');
-  if (!env.googleClientSecret) missing.push('Google Client Secret');
-  if (!env.googleCalendarRedirectUri) missing.push('Calendar redirect URI');
-  if (!isSecretStorageConfigured()) missing.push('EVENT_QR_ENCRYPTION_KEY');
+  const {
+    clientId,
+    clientIdDiffersFromEnvironment,
+    redirectUri,
+    missing: oauthMissing,
+  } = await googleOAuthConfiguration('calendar');
+  const calendarId = calendarIdProvider();
+  const missing = [...oauthMissing];
+  if (!calendarId) missing.push('GOOGLE_CALENDAR_ID for the institution-shared Calendar');
   if (missing.length) {
     return safeResult('google_calendar', 'NOT_CONFIGURED', false, `Google Calendar is missing ${missing.join(', ')}.`, 'Configure the listed backend values. The redirect URI must exactly match the Google Cloud OAuth client.');
   }
   if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
-    return safeResult('google_calendar', 'INVALID', false, 'The shared Google OAuth Client ID has an invalid format.', 'Use the web application Client ID paired with the server-side client secret.');
+    return safeResult('google_calendar', 'INVALID', false, 'The Google Calendar Client ID has an invalid format.', 'Use the web application Client ID paired with GOOGLE_CALENDAR_CLIENT_SECRET.');
   }
   let redirect;
   try {
-    redirect = new URL(env.googleCalendarRedirectUri);
+    redirect = new URL(redirectUri);
   } catch {
     return safeResult('google_calendar', 'INVALID', false, 'The Calendar redirect URI is invalid.', 'Set GOOGLE_CALENDAR_REDIRECT_URI to an absolute registered callback URL.');
   }
@@ -162,7 +250,7 @@ async function validateGoogleCalendar(context = {}) {
     return safeResult('google_calendar', 'INVALID', false, 'The Calendar redirect URI must use HTTP locally or HTTPS in production.', 'Register the exact callback URI in the Google Cloud OAuth client.');
   }
   if (
-    redirect.pathname !== '/api/auth/google/calendar/callback/'
+    redirect.pathname !== GOOGLE_CALENDAR_OAUTH_CALLBACK_PATH
     || redirect.username
     || redirect.password
     || redirect.search
@@ -172,11 +260,30 @@ async function validateGoogleCalendar(context = {}) {
   }
 
   if (!context.userId) {
-    return safeResult('google_calendar', 'PENDING', true, 'Server configuration is ready; connect an administrator Google account to verify access.', 'Connect Calendar from Administrator Settings to test the stored refresh authorization.');
+    return safeResult(
+      'google_calendar',
+      'PENDING',
+      true,
+      clientIdDiffersFromEnvironment
+        ? 'A saved Calendar Client ID override is active; its pairing with the backend-only secret is not yet verified.'
+        : 'Server configuration is ready; connect an administrator Google account to verify access.',
+      'Connect Calendar from Administrator Settings. A successful authorization verifies this Client ID and its matching GOOGLE_CALENDAR_CLIENT_SECRET.',
+    );
   }
-  const user = await User.findById(context.userId).select('+googleCalendarRefreshTokenEncrypted');
+  const user = await User.findById(context.userId).select('+googleCalendarRefreshTokenEncrypted +googleCalendarOAuthClientId');
   if (!user?.googleCalendarRefreshTokenEncrypted) {
-    return safeResult('google_calendar', 'PENDING', true, 'Server configuration is ready, but this administrator has not connected Google Calendar.', 'Use Connect Google Calendar in Administrator Settings.');
+    return safeResult(
+      'google_calendar',
+      'PENDING',
+      true,
+      clientIdDiffersFromEnvironment
+        ? 'A saved Calendar Client ID override is active; its pairing with the backend-only secret is not yet verified.'
+        : 'Server configuration is ready, but this administrator has not connected Google Calendar.',
+      'Use Connect Google Calendar in Administrator Settings. A successful authorization verifies this Client ID and its matching GOOGLE_CALENDAR_CLIENT_SECRET.',
+    );
+  }
+  if (user.googleCalendarReconnectRequired || user.googleCalendarOAuthClientId !== clientId) {
+    return safeResult('google_calendar', 'EXPIRED', true, 'This Admin’s Calendar authorization was issued for a different OAuth client.', 'Reconnect Google Calendar. The existing encrypted authorization is retained until reconnection.');
   }
 
   let refreshToken;
@@ -185,14 +292,14 @@ async function validateGoogleCalendar(context = {}) {
   } catch {
     throw new ValidationFailure('INVALID', 'The stored Calendar authorization cannot be decrypted.', 'Check EVENT_QR_ENCRYPTION_KEY. If it was rotated, reconnect this administrator account.');
   }
-  const oauth = oauthClientFactory(clientId, env.googleClientSecret, env.googleCalendarRedirectUri);
+  const oauth = oauthClientFactory(clientId, env.googleCalendarClientSecret, redirectUri);
   oauth.setCredentials({ refresh_token: refreshToken });
   const accessTokenResult = await timeout(oauth.getAccessToken(), 'Google OAuth did not respond before the validation timeout.');
   const accessToken = typeof accessTokenResult === 'string' ? accessTokenResult : accessTokenResult?.token;
   if (!accessToken) throw new ValidationFailure('EXPIRED', 'Google did not issue an access token for the stored Calendar authorization.', 'Reconnect Google Calendar from Administrator Settings.');
 
   const url = new URL(
-    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(env.googleCalendarId)}/events`,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
   );
   url.searchParams.set('maxResults', '1');
   url.searchParams.set('timeMin', new Date().toISOString());
@@ -203,6 +310,145 @@ async function validateGoogleCalendar(context = {}) {
   if (response.status === 403) throw new ValidationFailure('PERMISSION_DENIED', 'The connected account cannot read from the selected Calendar.', 'Grant Calendar event access to the OAuth client and reconnect.');
   if (!response.ok) throw new ValidationFailure(response.status >= 500 ? 'CONNECTION_ERROR' : 'INVALID', 'Google Calendar rejected the read-only access check.', 'Check Calendar API availability, the calendar ID, and the account permissions.');
   return safeResult('google_calendar', 'VALID', true, 'Google Calendar authorization and read-only event access were verified.', 'No action required.');
+}
+
+function validGoogleOAuthRedirectUri(value, callbackPath) {
+  try {
+    const redirect = new URL(value);
+    return ['http:', 'https:'].includes(redirect.protocol)
+      && (!env.isProduction || redirect.protocol === 'https:')
+      && redirect.pathname === callbackPath
+      && !redirect.username
+      && !redirect.password
+      && !redirect.search
+      && !redirect.hash;
+  } catch {
+    return false;
+  }
+}
+
+async function validateGoogleDrive(context = {}) {
+  const {
+    clientId,
+    clientIdDiffersFromEnvironment,
+    redirectUri,
+    missing,
+  } = await googleOAuthConfiguration('drive');
+  if (missing.length) {
+    return safeResult(
+      'google_drive',
+      'NOT_CONFIGURED',
+      false,
+      `Google Drive is missing required OAuth configuration: ${missing.join(', ')}.`,
+      'Configure the listed backend settings. GOOGLE_DRIVE_REDIRECT_URI must be the exact callback URL registered for the Drive OAuth client.',
+    );
+  }
+  if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
+    return safeResult(
+      'google_drive',
+      'INVALID',
+      false,
+      'The Google Drive Client ID has an invalid format.',
+      'Use the web application Client ID paired with GOOGLE_DRIVE_CLIENT_SECRET.',
+    );
+  }
+  if (!validGoogleOAuthRedirectUri(redirectUri, GOOGLE_DRIVE_OAUTH_CALLBACK_PATH)) {
+    return safeResult(
+      'google_drive',
+      'INVALID',
+      false,
+      'The Google Drive redirect URI does not match this application callback.',
+      'Set GOOGLE_DRIVE_REDIRECT_URI to the exact /api/auth/google/drive/callback/ URL registered in Google Cloud.',
+    );
+  }
+  if (!context.userId) {
+    return safeResult(
+      'google_drive',
+      'PENDING',
+      true,
+      clientIdDiffersFromEnvironment
+        ? 'A saved Drive Client ID override is active; its pairing with the backend-only secret is not yet verified.'
+        : 'Server configuration is ready; an Admin must connect Google Drive before access can be verified.',
+      'Connect Google Drive from Administrator Settings. A successful authorization verifies this Client ID and its matching GOOGLE_DRIVE_CLIENT_SECRET.',
+    );
+  }
+
+  const user = await User.findById(context.userId).select('+googleDriveRefreshTokenEncrypted +googleDriveOAuthClientId');
+  if (!user?.googleDriveRefreshTokenEncrypted) {
+    return safeResult(
+      'google_drive',
+      user?.googleDriveReconnectRequired ? 'EXPIRED' : 'PENDING',
+      true,
+      user?.googleDriveReconnectRequired
+        ? 'This Admin’s Google Drive authorization was revoked or expired.'
+        : clientIdDiffersFromEnvironment
+          ? 'A saved Drive Client ID override is active; its pairing with the backend-only secret is not yet verified.'
+          : 'This Admin has not connected Google Drive.',
+      'Connect or reconnect Google Drive from Administrator Settings. A successful authorization verifies this Client ID and its matching GOOGLE_DRIVE_CLIENT_SECRET.',
+    );
+  }
+  if (user.googleDriveReconnectRequired || user.googleDriveOAuthClientId !== clientId) {
+    return safeResult('google_drive', 'EXPIRED', true, 'This Admin’s Drive authorization was issued for a different OAuth client.', 'Reconnect Google Drive. The existing encrypted authorization is retained until reconnection.');
+  }
+
+  let refreshToken;
+  try {
+    refreshToken = decryptSecret(user.googleDriveRefreshTokenEncrypted);
+  } catch {
+    throw new ValidationFailure(
+      'INVALID',
+      'The stored Google Drive authorization cannot be decrypted.',
+      'Check EVENT_QR_ENCRYPTION_KEY. If it was rotated, reconnect this Admin account.',
+    );
+  }
+
+  const oauth = await driveOAuthClientFactory('drive');
+  oauth.setCredentials({ refresh_token: refreshToken });
+  const accessTokenResult = await timeout(
+    oauth.getAccessToken(),
+    'Google Drive authorization did not respond before the validation timeout.',
+  );
+  const accessToken = typeof accessTokenResult === 'string' ? accessTokenResult : accessTokenResult?.token;
+  if (!accessToken) {
+    throw new ValidationFailure(
+      'EXPIRED',
+      'Google did not issue an access token for this Admin’s Drive authorization.',
+      'Reconnect Google Drive from Administrator Settings.',
+    );
+  }
+
+  const url = new URL('https://www.googleapis.com/drive/v3/files');
+  url.searchParams.set('q', DRIVE_HEALTH_QUERY);
+  url.searchParams.set('spaces', 'drive');
+  url.searchParams.set('fields', 'files(id)');
+  url.searchParams.set('pageSize', '1');
+  const response = await fetchWithTimeout(url, {
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+  if (response.status === 401) {
+    throw new ValidationFailure('EXPIRED', 'Google rejected the Drive access token.', 'Reconnect Google Drive from Administrator Settings.');
+  }
+  if (response.status === 403) {
+    throw new ValidationFailure(
+      'PERMISSION_DENIED',
+      'Google accepted the Drive authorization but denied the safe report-metadata check.',
+      'Enable the Google Drive API and reconnect the Admin account with the drive.file scope.',
+    );
+  }
+  if (!response.ok) {
+    throw new ValidationFailure(
+      response.status >= 500 ? 'CONNECTION_ERROR' : 'INVALID',
+      'Google Drive rejected the safe report-metadata check.',
+      'Check Google Drive API availability and reconnect the Admin account if needed.',
+    );
+  }
+  return safeResult(
+    'google_drive',
+    'VALID',
+    true,
+    'This Admin’s Drive authorization and app-created report access were verified without reading report contents.',
+    'No action required.',
+  );
 }
 
 function parseFirebaseServiceAccount() {
@@ -246,14 +492,15 @@ async function validateFirebaseMessaging() {
     throw new ValidationFailure('CONNECTION_ERROR', 'Firebase browser configuration could not be read.', 'Check the MongoDB connection and retry.');
   }
   const webConfig = webStatus.firebaseWebConfig;
+  let browserConfigurationUnavailable = false;
   if (!webStatus.firebaseWebConfigConfigured) {
     const storedConfig = await SystemSetting.findById(FIREBASE_WEB_CONFIG_SETTING).lean();
     if (storedConfig?.value) {
       return safeResult('firebase_messaging', 'INVALID', false, 'The saved Firebase web configuration is invalid.', 'Replace it with a valid Firebase web configuration and VAPID public key from the same project.');
     }
-    return safeResult('firebase_messaging', 'NOT_CONFIGURED', false, 'Backend credentials are present, but Firebase web configuration or VAPID key is missing.', 'Save a valid Firebase web configuration with VAPID public key in Administrator Settings or configure the frontend VITE_FIREBASE_* values.');
+    browserConfigurationUnavailable = true;
   }
-  if (webConfig.projectId !== serviceAccount.credentials.project_id) {
+  if (!browserConfigurationUnavailable && webConfig.projectId !== serviceAccount.credentials.project_id) {
     return safeResult('firebase_messaging', 'INVALID', false, 'Firebase web configuration and service-account project IDs do not match.', 'Use browser configuration and a service account from the same Firebase project.');
   }
 
@@ -263,14 +510,36 @@ async function validateFirebaseMessaging() {
   const accessToken = typeof tokenResult === 'string' ? tokenResult : tokenResult?.token;
   if (!accessToken) throw new ValidationFailure('INVALID', 'Google did not issue an access token for the Firebase service account.', 'Check that the service-account key is active and belongs to the configured project.');
   const response = await fetchWithTimeout(
-    `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(serviceAccount.credentials.project_id)}`,
-    { headers: { authorization: `Bearer ${accessToken}` } },
+    `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(serviceAccount.credentials.project_id)}/messages:send`,
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        validate_only: true,
+        message: {
+          topic: 'attendance-health-check-no-subscribers',
+          data: { healthCheck: 'true' },
+        },
+      }),
+    },
   );
   if (response.status === 401) throw new ValidationFailure('EXPIRED', 'Google rejected the Firebase service-account access token.', 'Create or activate a valid service-account key and restart the backend.');
-  if (response.status === 403) throw new ValidationFailure('PERMISSION_DENIED', 'The Firebase service account cannot access the FCM project.', 'Enable the Firebase Cloud Messaging API and grant required project permissions.');
-  if (response.status === 404) throw new ValidationFailure('INVALID', 'The Firebase project was not found by the FCM API.', 'Check the project ID and enable the Firebase Cloud Messaging API.');
-  if (!response.ok) throw new ValidationFailure(response.status >= 500 ? 'CONNECTION_ERROR' : 'INVALID', 'The FCM read-only project access check failed.', 'Check FCM API availability and project configuration.');
-  return safeResult('firebase_messaging', 'VALID', true, 'Firebase service-account authentication, project access, and browser configuration were verified. No notification was sent.', 'No action required.');
+  if (response.status === 403) throw new ValidationFailure('PERMISSION_DENIED', 'The Firebase service account cannot validate messages for this FCM project.', 'Enable the Firebase Cloud Messaging API in the matching Firebase project and grant the service account FCM send permission.');
+  if (response.status === 404) throw new ValidationFailure('INVALID', 'The FCM API could not find the configured Firebase project.', 'Confirm the matching project is an active Firebase project and that the Firebase Cloud Messaging API is enabled in that same Google Cloud project.');
+  if (!response.ok) throw new ValidationFailure(response.status >= 500 ? 'CONNECTION_ERROR' : 'INVALID', 'The non-delivering FCM validation request was rejected.', 'Check FCM API availability and project configuration. No notification was sent.');
+  if (browserConfigurationUnavailable) {
+    return safeResult(
+      'firebase_messaging',
+      'PENDING',
+      false,
+      'Firebase service-account authentication and FCM API access were verified, but no Admin-saved browser configuration was available for project comparison.',
+      'The browser may be using frontend VITE_FIREBASE_* defaults. Save that public web configuration in Administrator Settings to verify its project matches the backend service account. No notification was sent.',
+    );
+  }
+  return safeResult('firebase_messaging', 'VALID', true, 'Firebase service-account authentication, FCM project access, and browser configuration were verified with a non-delivering request. No notification was sent.', 'No action required.');
 }
 
 export async function assertFirebaseMessagingReady() {
@@ -290,9 +559,24 @@ async function validateRecaptcha() {
   if (!status.available) throw new ValidationFailure('CONNECTION_ERROR', 'reCAPTCHA settings could not be read.', 'Check the MongoDB connection and retry.');
   const siteKey = typeof status.siteKey === 'string' && status.siteKey.trim();
   const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
-  if (!siteKey || !secretKey) {
-    const missing = [!siteKey && 'public site key', !secretKey && 'backend secret key'].filter(Boolean);
-    return safeResult('recaptcha', 'NOT_CONFIGURED', false, `reCAPTCHA is missing its ${missing.join(' and ')}.`, 'Configure the public site key in Administrator Settings and RECAPTCHA_SECRET_KEY on the backend.');
+  if (!secretKey) {
+    return safeResult('recaptcha', 'NOT_CONFIGURED', false, 'reCAPTCHA is missing its backend secret key.', 'Configure RECAPTCHA_SECRET_KEY on the backend.');
+  }
+  if (!siteKey) {
+    return safeResult(
+      'recaptcha',
+      'PENDING',
+      false,
+      'The backend secret is configured, but no Admin-saved public site key is available for health verification.',
+      'Save the public site key in Administrator Settings, then complete a real login CAPTCHA challenge. A key format check or frontend environment fallback alone cannot verify provider access.',
+    );
+  }
+  const verifiedAt = await readFlowVerification('recaptcha');
+  if (verifiedAt) {
+    return withTimes(
+      safeResult('recaptcha', 'VALID', true, 'A real user-submitted reCAPTCHA token was successfully verified.', 'No action required.'),
+      verifiedAt,
+    );
   }
   return safeResult(
     'recaptcha',
@@ -338,20 +622,56 @@ async function validateMongoDb() {
 const defaultAdapters = Object.freeze({
   google_oauth: validateGoogleOAuth,
   google_calendar: validateGoogleCalendar,
+  google_drive: validateGoogleDrive,
   firebase_messaging: validateFirebaseMessaging,
   recaptcha: validateRecaptcha,
   smtp: validateSmtp,
   mongodb: validateMongoDb,
 });
 let adapters = { ...defaultAdapters };
-let oauthClientFactory = (clientId, clientSecret, redirectUri) => new OAuth2Client(clientId, clientSecret, redirectUri);
+let oauthClientFactory = (clientId, clientSecret, redirectUri) => new OAuth2Client({
+  clientId,
+  clientSecret,
+  redirectUri,
+  transporterOptions: { timeout: REQUEST_TIMEOUT_MS },
+});
+let driveOAuthClientFactory = createGoogleOAuthClient;
+let calendarIdProvider = () => env.googleCalendarId;
 let firebaseAuthFactory = (credentials) => new GoogleAuth({
   credentials,
   scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+  transporterOptions: { timeout: REQUEST_TIMEOUT_MS },
 });
 
 function cacheKey(provider, context) {
-  return `${provider}:${provider === 'google_calendar' ? String(context.userId || '') : ''}`;
+  return `${provider}:${['google_calendar', 'google_drive'].includes(provider) ? String(context.userId || '') : ''}`;
+}
+
+function advanceGeneration(key) {
+  generations.set(key, (generations.get(key) || 0) + 1);
+  pending.delete(key);
+}
+
+export function invalidateIntegrationStatus(provider, context = {}, { allUsers = false } = {}) {
+  validateProvider(provider);
+  if (allUsers && ['google_calendar', 'google_drive'].includes(provider)) {
+    const prefix = `${provider}:`;
+    const keys = new Set([
+      ...cache.keys(),
+      ...pending.keys(),
+      ...generations.keys(),
+    ]);
+    for (const key of keys) {
+      if (key.startsWith(prefix)) {
+        advanceGeneration(key);
+        cache.delete(key);
+      }
+    }
+    return;
+  }
+  const key = cacheKey(provider, context);
+  advanceGeneration(key);
+  cache.delete(key);
 }
 
 function withTimes(result, checkedAt) {
@@ -372,13 +692,21 @@ export async function validateIntegration(provider, context = {}, options = {}) 
   validateProvider(provider);
   const key = cacheKey(provider, context);
   const now = Date.now();
-  const cached = cache.get(key);
-  if (!options.force && cached && now < cached.expiresAt) return cached.result;
+  let cached = cache.get(key);
+  if (cached?.verifiedByFlow) {
+    const fingerprint = await flowVerificationFingerprint(provider);
+    if (!fingerprint || fingerprint !== cached.verificationFingerprint) {
+      cache.delete(key);
+      cached = null;
+    }
+  }
+  if (!options.force && cached && (cached.verifiedByFlow || now < cached.expiresAt)) return cached.result;
   if (pending.has(key)) return pending.get(key);
   if (options.force && now - (lastStarted.get(key) || 0) < VALIDATION_COOLDOWN_MS && cached) {
     return cached.result;
   }
 
+  const generation = generations.get(key) || 0;
   lastStarted.set(key, now);
   const run = (async () => {
     let result;
@@ -388,10 +716,32 @@ export async function validateIntegration(provider, context = {}, options = {}) 
       const failure = validationFailure(error);
       result = safeResult(provider, failure.status, true, failure.message, failure.troubleshooting);
     }
-    const timestamped = withTimes(result, new Date());
-    cache.set(key, { result: timestamped, expiresAt: Date.now() + CACHE_TTL_MS });
+    const current = cache.get(key);
+    let verifiedByFlow = current?.verifiedByFlow === true;
+    let verificationFingerprint = current?.verificationFingerprint || null;
+    if (result.status === 'PENDING' && current?.verifiedByFlow) {
+      const fingerprint = await flowVerificationFingerprint(provider);
+      if (fingerprint && fingerprint === current.verificationFingerprint) {
+        result = current.result;
+      } else {
+        verifiedByFlow = false;
+        verificationFingerprint = null;
+      }
+    }
+    const timestamped = result.lastChecked ? result : withTimes(result, new Date());
+    if (result.status !== 'VALID') verifiedByFlow = false;
+    if ((generations.get(key) || 0) === generation) {
+      cache.set(key, {
+        result: timestamped,
+        expiresAt: verifiedByFlow ? Number.POSITIVE_INFINITY : Date.now() + CACHE_TTL_MS,
+        verifiedByFlow,
+        verificationFingerprint,
+      });
+    }
     return timestamped;
-  })().finally(() => pending.delete(key));
+  })().finally(() => {
+    if (pending.get(key) === run) pending.delete(key);
+  });
   pending.set(key, run);
   return run;
 }
@@ -408,7 +758,7 @@ export async function getIntegrationStatuses(context = {}) {
   return validateAllIntegrations(context);
 }
 
-export function recordIntegrationValidation(provider, {
+export async function recordIntegrationValidation(provider, {
   status,
   configured = true,
   message,
@@ -423,7 +773,17 @@ export function recordIntegrationValidation(provider, {
     checkedAt,
   );
   const key = cacheKey(provider, { userId });
-  cache.set(key, { result, expiresAt: checkedAt.getTime() + CACHE_TTL_MS });
+  advanceGeneration(key);
+  const verifiedByFlow = REAL_FLOW_PROVIDERS.has(provider) && status === 'VALID';
+  const verificationFingerprint = REAL_FLOW_PROVIDERS.has(provider)
+    ? await persistFlowVerification(provider, status, checkedAt)
+    : null;
+  cache.set(key, {
+    result,
+    expiresAt: verifiedByFlow ? Number.POSITIVE_INFINITY : checkedAt.getTime() + CACHE_TTL_MS,
+    verifiedByFlow,
+    verificationFingerprint,
+  });
 }
 
 export function __setIntegrationValidationAdaptersForTests(overrides = {}) {
@@ -432,17 +792,28 @@ export function __setIntegrationValidationAdaptersForTests(overrides = {}) {
 
 export function __setIntegrationValidationProviderFactoriesForTests(factories = {}) {
   oauthClientFactory = factories.oauthClientFactory || oauthClientFactory;
+  driveOAuthClientFactory = factories.driveOAuthClientFactory || driveOAuthClientFactory;
+  calendarIdProvider = factories.calendarIdProvider || calendarIdProvider;
   firebaseAuthFactory = factories.firebaseAuthFactory || firebaseAuthFactory;
 }
 
 export function __resetIntegrationValidationForTests() {
   adapters = { ...defaultAdapters };
-  oauthClientFactory = (clientId, clientSecret, redirectUri) => new OAuth2Client(clientId, clientSecret, redirectUri);
+  oauthClientFactory = (clientId, clientSecret, redirectUri) => new OAuth2Client({
+    clientId,
+    clientSecret,
+    redirectUri,
+    transporterOptions: { timeout: REQUEST_TIMEOUT_MS },
+  });
+  driveOAuthClientFactory = createGoogleOAuthClient;
+  calendarIdProvider = () => env.googleCalendarId;
   firebaseAuthFactory = (credentials) => new GoogleAuth({
     credentials,
     scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+    transporterOptions: { timeout: REQUEST_TIMEOUT_MS },
   });
   cache.clear();
   pending.clear();
   lastStarted.clear();
+  generations.clear();
 }

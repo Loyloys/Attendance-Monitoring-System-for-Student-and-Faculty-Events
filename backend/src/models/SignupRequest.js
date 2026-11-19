@@ -42,7 +42,7 @@ const signupRequestSchema = new mongoose.Schema({
   reviewedAt: { type: Date, default: null },
   reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   createdAt: { type: Date, default: Date.now },
-}, { versionKey: false });
+}, { versionKey: 'revision', optimisticConcurrency: true });
 
 // One request per verified Google subject and one pending request per email.
 signupRequestSchema.index(

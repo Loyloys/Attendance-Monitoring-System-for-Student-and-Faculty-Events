@@ -4,7 +4,7 @@ import { deletePushToken, getPushToken, listenForPushMessages, pushNotifications
 
 type PushState = 'checking' | 'unsupported' | 'unconfigured' | 'disabled' | 'off' | 'enabled' | 'working' | 'error';
 
-export default function PushNotificationControl() {
+export default function PushNotificationControl({ showControl = true }: { showControl?: boolean }) {
   const [state, setState] = useState<PushState>('checking');
   const [message, setMessage] = useState('');
 
@@ -108,6 +108,8 @@ export default function PushNotificationControl() {
       };
     });
   }, [state]);
+
+  if (!showControl) return null;
 
   if (state === 'checking') {
     return <p role="status" className="app-card mt-5 p-4 text-sm text-slate-500">Checking browser notifications…</p>;

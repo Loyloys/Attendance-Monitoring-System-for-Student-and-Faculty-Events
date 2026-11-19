@@ -5,6 +5,7 @@ import { eventAllows } from '../utils/events.js';
 import { summarizeAttendance } from './attendanceSummary.js';
 import { getManagedEvent } from './eventService.js';
 import { calendarUrlForEvent } from './eventSerializer.js';
+import { recordAudit } from './auditService.js';
 
 export function personalRecordStatus(record) {
   return record.qualification ?? record.status;
@@ -97,6 +98,13 @@ export async function submitFeedback(user, eventId, data) {
       rating,
       comments,
       submittedAt: new Date(),
+    });
+    await recordAudit({
+      actor: user,
+      action: 'event_feedback_submitted',
+      targetUser: user,
+      event,
+      detail: 'Submitted event feedback.',
     });
     return feedback;
   } catch (error) {

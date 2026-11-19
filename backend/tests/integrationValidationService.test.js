@@ -18,10 +18,16 @@ const firebaseWebConfig = {
 };
 
 process.env.NODE_ENV = 'test';
-process.env.GOOGLE_CLIENT_ID = googleClientId;
-process.env.GOOGLE_CLIENT_SECRET = 'test-calendar-client-secret';
+process.env.CUSTOM_GOOGLE_CLIENT_ID = googleClientId;
+process.env.GOOGLE_DRIVE_CLIENT_ID = '1234567890-drive.apps.googleusercontent.com';
+process.env.GOOGLE_DRIVE_CLIENT_SECRET = 'test-drive-client-secret';
+process.env.GOOGLE_DRIVE_REDIRECT_URI = 'http://localhost:8000/api/auth/google/drive/callback/';
+process.env.GOOGLE_CALENDAR_CLIENT_ID = '1234567890-calendar.apps.googleusercontent.com';
+process.env.GOOGLE_CALENDAR_CLIENT_SECRET = 'test-calendar-client-secret';
 process.env.GOOGLE_CALENDAR_REDIRECT_URI = 'http://localhost:8000/api/auth/google/calendar/callback/';
+process.env.GOOGLE_CALENDAR_ID = 'shared-calendar@attendance-test.iam.gserviceaccount.com';
 process.env.EVENT_QR_ENCRYPTION_KEY = 'test-only-event-qr-encryption-key-0123456789abcdef';
+process.env.RECAPTCHA_SECRET_KEY = 'test-only-recaptcha-secret';
 process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
   type: 'service_account',
   project_id: firebaseWebConfig.projectId,
@@ -37,6 +43,8 @@ const {
   __setIntegrationValidationAdaptersForTests,
   __setIntegrationValidationProviderFactoriesForTests,
   getIntegrationStatus,
+  invalidateIntegrationStatus,
+  recordIntegrationValidation,
   validateAllIntegrations,
   validateIntegration,
 } = await import('../src/services/integrationValidationService.js');
@@ -44,8 +52,8 @@ const { SystemSetting, User } = await import('../src/models/index.js');
 const { encryptSecret } = await import('../src/utils/secretBox.js');
 const {
   FIREBASE_WEB_CONFIG_SETTING,
-  GOOGLE_CLIENT_ID_SETTING,
   GOOGLE_OAUTH_SETTING,
+  RECAPTCHA_SITE_KEY_SETTING,
 } = await import('../src/services/systemSettingsService.js');
 const {
   __resetEmailTransportFactory,
@@ -54,12 +62,16 @@ const {
 } = await import('../src/services/emailService.js');
 
 const originalFindById = SystemSetting.findById;
+const originalFindByIdAndUpdate = SystemSetting.findByIdAndUpdate;
+const originalDeleteOne = SystemSetting.deleteOne;
 const originalUserFindById = User.findById;
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   __resetIntegrationValidationForTests();
   SystemSetting.findById = originalFindById;
+  SystemSetting.findByIdAndUpdate = originalFindByIdAndUpdate;
+  SystemSetting.deleteOne = originalDeleteOne;
   User.findById = originalUserFindById;
   globalThis.fetch = originalFetch;
   __resetEmailTransportFactory();
@@ -79,6 +91,7 @@ test('validation returns safe timestamps and distinguishes provider result class
   __setIntegrationValidationAdaptersForTests({
     google_oauth: async () => result('google_oauth', 'PENDING'),
     google_calendar: async () => { throw Object.assign(new Error('revoked refresh token'), { code: 'invalid_grant' }); },
+    google_drive: async () => result('google_drive', 'PENDING'),
     firebase_messaging: async () => { throw Object.assign(new Error('private credential must not leak'), { code: 'EAUTH' }); },
     recaptcha: async () => result('recaptcha', 'NOT_CONFIGURED', false),
     smtp: async () => { throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }); },
@@ -90,6 +103,7 @@ test('validation returns safe timestamps and distinguishes provider result class
 
   assert.equal(byProvider.google_oauth.status, 'PENDING');
   assert.equal(byProvider.google_calendar.status, 'EXPIRED');
+  assert.equal(byProvider.google_drive.status, 'PENDING');
   assert.equal(byProvider.firebase_messaging.status, 'INVALID');
   assert.equal(byProvider.recaptcha.status, 'NOT_CONFIGURED');
   assert.equal(byProvider.smtp.status, 'CONNECTION_ERROR');
@@ -136,7 +150,7 @@ test('validation caches provider results until the next check and coalesces conc
 test('validation cooldown prevents repeated provider calls and validate-all reports each provider', async () => {
   let calls = 0;
   const adapters = {};
-  for (const provider of ['google_oauth', 'google_calendar', 'firebase_messaging', 'recaptcha', 'smtp', 'mongodb']) {
+  for (const provider of ['google_oauth', 'google_calendar', 'google_drive', 'firebase_messaging', 'recaptcha', 'smtp', 'mongodb']) {
     adapters[provider] = async () => {
       calls += 1;
       return result(provider);
@@ -148,21 +162,55 @@ test('validation cooldown prevents repeated provider calls and validate-all repo
   await validateIntegration('smtp', {}, { force: true });
   assert.equal(calls, 1);
   const all = await validateAllIntegrations();
-  assert.equal(all.length, 6);
-  assert.equal(calls, 6);
+  assert.equal(all.length, 7);
+  assert.equal(calls, 7);
+});
+
+test('a saved setting invalidates cached provider results so the next forced check uses the new value', async () => {
+  let calls = 0;
+  __setIntegrationValidationAdaptersForTests({
+    google_oauth: async () => {
+      calls += 1;
+      return result('google_oauth', calls === 1 ? 'PENDING' : 'INVALID');
+    },
+  });
+
+  assert.equal((await validateIntegration('google_oauth', {}, { force: true })).status, 'PENDING');
+  invalidateIntegrationStatus('google_oauth');
+  assert.equal((await validateIntegration('google_oauth', {}, { force: true })).status, 'INVALID');
+  assert.equal(calls, 2);
+});
+
+test('provider health caches can be invalidated for all Admins', async () => {
+  let calls = 0;
+  __setIntegrationValidationAdaptersForTests({
+    google_calendar: async () => {
+      calls += 1;
+      return result('google_calendar', calls === 1 ? 'VALID' : 'PENDING');
+    },
+  });
+
+  assert.equal((await validateIntegration('google_calendar', { userId: 'admin-one' }, { force: true })).status, 'VALID');
+  assert.equal((await validateIntegration('google_calendar', { userId: 'admin-two' }, { force: true })).status, 'PENDING');
+  invalidateIntegrationStatus('google_calendar', {}, { allUsers: true });
+  assert.equal((await validateIntegration('google_calendar', { userId: 'admin-one' }, { force: true })).status, 'PENDING');
+  assert.equal((await validateIntegration('google_calendar', { userId: 'admin-two' }, { force: true })).status, 'PENDING');
+  assert.equal(calls, 4);
 });
 
 test('real Calendar and FCM validators verify mocked provider access without exposing tokens', async () => {
   SystemSetting.findById = (id) => ({
     lean: async () => {
-      if (id === GOOGLE_CLIENT_ID_SETTING) return { value: googleClientId };
       if (id === GOOGLE_OAUTH_SETTING) return { value: true };
       if (id === FIREBASE_WEB_CONFIG_SETTING) return { value: firebaseWebConfig };
       return null;
     },
   });
   User.findById = () => ({
-    select: async () => ({ googleCalendarRefreshTokenEncrypted: encryptSecret('test-refresh-token') }),
+    select: async () => ({
+      googleCalendarRefreshTokenEncrypted: encryptSecret('test-refresh-token'),
+      googleCalendarOAuthClientId: process.env.GOOGLE_CALENDAR_CLIENT_ID,
+    }),
   });
   __setIntegrationValidationProviderFactoriesForTests({
     oauthClientFactory: () => ({
@@ -173,8 +221,13 @@ test('real Calendar and FCM validators verify mocked provider access without exp
       getClient: async () => ({ getAccessToken: async () => 'firebase-access-token' }),
     }),
   });
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, options) => {
     assert.match(String(url), /googleapis\.com\/(calendar\/v3\/calendars|v1\/projects)\//);
+    if (String(url).includes('fcm.googleapis.com')) {
+      assert.match(String(url), /\/messages:send$/);
+      assert.equal(options.method, 'POST');
+      assert.equal(JSON.parse(options.body).validate_only, true);
+    }
     return { ok: true, status: 200 };
   };
 
@@ -186,10 +239,10 @@ test('real Calendar and FCM validators verify mocked provider access without exp
 });
 
 test('Google OAuth reports configured keys as pending until an actual ID token is verified', async () => {
-  let configuredClientId = googleClientId;
+  let legacyOverride = googleClientId;
   SystemSetting.findById = (id) => ({
     lean: async () => {
-      if (id === GOOGLE_CLIENT_ID_SETTING) return { value: configuredClientId };
+      if (id === 'google_client_id') return { value: legacyOverride };
       if (id === GOOGLE_OAUTH_SETTING) return { value: true };
       return null;
     },
@@ -200,22 +253,313 @@ test('Google OAuth reports configured keys as pending until an actual ID token i
   assert.match(pendingStatus.message, /real ID token/);
 
   __resetIntegrationValidationForTests();
-  configuredClientId = 'not-a-google-client-id';
-  const invalidStatus = await validateIntegration('google_oauth');
-  assert.equal(invalidStatus.status, 'INVALID');
-  assert.equal(invalidStatus.configured, false);
+  legacyOverride = 'not-a-google-client-id';
+  const unchangedStatus = await validateIntegration('google_oauth');
+  assert.equal(unchangedStatus.status, 'PENDING');
+  assert.equal(unchangedStatus.configured, true);
+});
+
+test('real Google OAuth and reCAPTCHA verification remain VALID after health rechecks', async () => {
+  let legacyOverride = googleClientId;
+  let configuredSiteKey = 'test-recaptcha-site-key';
+  const persistedEvidence = new Map();
+  SystemSetting.findById = (id) => ({
+    lean: async () => {
+      if (id === 'google_client_id') return { value: legacyOverride };
+      if (id === GOOGLE_OAUTH_SETTING) return { value: true };
+      if (id === RECAPTCHA_SITE_KEY_SETTING) return { value: configuredSiteKey };
+      const evidence = persistedEvidence.get(id);
+      return evidence ? { value: evidence } : null;
+    },
+  });
+  SystemSetting.findByIdAndUpdate = async (id, update) => {
+    persistedEvidence.set(id, update.$set.value);
+  };
+  SystemSetting.deleteOne = async ({ _id }) => {
+    persistedEvidence.delete(_id);
+  };
+
+  for (const provider of ['google_oauth', 'recaptcha']) {
+    const beforeFlow = await validateIntegration(provider);
+    assert.equal(beforeFlow.status, 'PENDING');
+
+    await recordIntegrationValidation(provider, {
+      status: 'VALID',
+      message: `A real ${provider} flow was verified.`,
+    });
+    const afterFlow = await getIntegrationStatus(provider);
+    assert.equal(afterFlow.status, 'VALID');
+    assert.doesNotMatch(JSON.stringify(afterFlow), /test-only-recaptcha-secret|fingerprint|test-recaptcha-site-key/);
+
+    const originalDateNow = Date.now;
+    __setIntegrationValidationAdaptersForTests({
+      [provider]: async () => result(provider, 'PENDING'),
+    });
+    Date.now = () => originalDateNow() + 6_000;
+    let afterForcedRecheck;
+    try {
+      afterForcedRecheck = await validateIntegration(provider, {}, { force: true });
+    } finally {
+      Date.now = originalDateNow;
+    }
+    assert.equal(afterForcedRecheck.status, 'VALID');
+
+    __resetIntegrationValidationForTests();
+    assert.equal((await validateIntegration(provider)).status, 'VALID');
+
+    if (provider === 'google_oauth') {
+      legacyOverride = '9876543210-old-shared.apps.googleusercontent.com';
+      __resetIntegrationValidationForTests();
+      assert.equal((await validateIntegration(provider)).status, 'VALID');
+    } else {
+      configuredSiteKey = 'changed-recaptcha-site-key';
+      __resetIntegrationValidationForTests();
+      assert.equal((await validateIntegration(provider)).status, 'PENDING');
+    }
+
+    if (provider === 'google_oauth') {
+      legacyOverride = googleClientId;
+    } else {
+      configuredSiteKey = 'test-recaptcha-site-key';
+    }
+    __resetIntegrationValidationForTests();
+    assert.equal((await validateIntegration(provider)).status, 'VALID');
+
+    await recordIntegrationValidation(provider, {
+      status: 'INVALID',
+      message: `A real ${provider} flow reported an invalid configuration.`,
+    });
+    assert.equal((await getIntegrationStatus(provider)).status, 'INVALID');
+    __resetIntegrationValidationForTests();
+    assert.equal((await validateIntegration(provider)).status, 'PENDING');
+  }
+});
+
+test('Drive and Calendar Client ID overrides remain pending until their own authorization succeeds', async () => {
+  const overrides = new Map([
+    ['google_drive_client_id', '2222222222-admin-drive.apps.googleusercontent.com'],
+    ['google_calendar_client_id', '3333333333-admin-calendar.apps.googleusercontent.com'],
+  ]);
+  SystemSetting.findById = (id) => ({
+    lean: async () => overrides.has(id) ? { value: overrides.get(id) } : null,
+  });
+
+  const drive = await validateIntegration('google_drive');
+  const calendar = await validateIntegration('google_calendar');
+
+  assert.equal(drive.status, 'PENDING');
+  assert.equal(calendar.status, 'PENDING');
+  assert.equal(drive.configured, true);
+  assert.equal(calendar.configured, true);
+  assert.match(drive.message, /pairing with the backend-only secret is not yet verified/);
+  assert.match(calendar.message, /pairing with the backend-only secret is not yet verified/);
+  assert.match(drive.troubleshooting, /GOOGLE_DRIVE_CLIENT_SECRET/);
+  assert.match(calendar.troubleshooting, /GOOGLE_CALENDAR_CLIENT_SECRET/);
+});
+
+test('Drive and Calendar health report a rejected provider-specific ID/secret pairing', async () => {
+  const driveId = '2222222222-admin-drive.apps.googleusercontent.com';
+  const calendarId = '3333333333-admin-calendar.apps.googleusercontent.com';
+  const overrides = new Map([
+    ['google_drive_client_id', driveId],
+    ['google_calendar_client_id', calendarId],
+  ]);
+  SystemSetting.findById = (id) => ({
+    lean: async () => overrides.has(id) ? { value: overrides.get(id) } : null,
+  });
+  User.findById = (id) => ({
+    select: async () => id === 'drive-admin'
+      ? {
+        googleDriveRefreshTokenEncrypted: encryptSecret('drive-refresh-test-token'),
+        googleDriveOAuthClientId: driveId,
+      }
+      : {
+        googleCalendarRefreshTokenEncrypted: encryptSecret('calendar-refresh-test-token'),
+        googleCalendarOAuthClientId: calendarId,
+      },
+  });
+  const rejectedClient = () => ({
+    setCredentials() {},
+    getAccessToken: async () => {
+      const error = new Error('test-only OAuth client mismatch');
+      error.code = 'invalid_client';
+      throw error;
+    },
+  });
+  __setIntegrationValidationProviderFactoriesForTests({
+    driveOAuthClientFactory: rejectedClient,
+    oauthClientFactory: rejectedClient,
+  });
+
+  const drive = await validateIntegration('google_drive', { userId: 'drive-admin' });
+  const calendar = await validateIntegration('google_calendar', { userId: 'calendar-admin' });
+
+  for (const status of [drive, calendar]) {
+    assert.equal(status.status, 'INVALID', JSON.stringify(status));
+    assert.equal(status.configured, true);
+    assert.match(status.message, /Client ID and secret pairing/);
+    assert.match(status.troubleshooting, /matching backend-only client secret/);
+  }
+});
+
+test('Calendar health remains not configured without the institution-shared Calendar ID', async () => {
+  SystemSetting.findById = () => ({ lean: async () => null });
+  __setIntegrationValidationProviderFactoriesForTests({ calendarIdProvider: () => '' });
+
+  const status = await validateIntegration('google_calendar');
+
+  assert.equal(status.status, 'NOT_CONFIGURED');
+  assert.equal(status.configured, false);
+  assert.match(status.message, /GOOGLE_CALENDAR_ID.*institution-shared Calendar/);
+});
+
+test('Drive health is per Admin and distinguishes missing, revoked, and verified authorization', async () => {
+  SystemSetting.findById = () => ({ lean: async () => null });
+  const users = {
+    'admin-connected': {
+      googleDriveRefreshTokenEncrypted: encryptSecret('drive-refresh-token'),
+      googleDriveOAuthClientId: process.env.GOOGLE_DRIVE_CLIENT_ID,
+    },
+    'admin-missing': { googleDriveRefreshTokenEncrypted: null, googleDriveReconnectRequired: false },
+    'admin-revoked': { googleDriveRefreshTokenEncrypted: null, googleDriveReconnectRequired: true },
+  };
+  User.findById = (id) => ({ select: async () => users[id] });
+  __setIntegrationValidationProviderFactoriesForTests({
+    driveOAuthClientFactory: async (purpose) => {
+      assert.equal(purpose, 'drive');
+      return {
+        setCredentials() {},
+        getAccessToken: async () => ({ token: 'drive-access-token' }),
+      };
+    },
+  });
+  globalThis.fetch = async (url) => {
+    const requestUrl = new URL(String(url));
+    assert.equal(requestUrl.origin, 'https://www.googleapis.com');
+    assert.equal(requestUrl.pathname, '/drive/v3/files');
+    assert.equal(requestUrl.searchParams.get('q'), 'trashed=false');
+    assert.equal(requestUrl.searchParams.get('fields'), 'files(id)');
+    return { ok: true, status: 200 };
+  };
+
+  const verified = await validateIntegration('google_drive', { userId: 'admin-connected' });
+  const missing = await validateIntegration('google_drive', { userId: 'admin-missing' });
+  const revoked = await validateIntegration('google_drive', { userId: 'admin-revoked' });
+
+  assert.equal(verified.status, 'VALID');
+  assert.equal(missing.status, 'PENDING');
+  assert.equal(revoked.status, 'EXPIRED');
+  assert.doesNotMatch(JSON.stringify([verified, missing, revoked]), /drive-refresh-token|drive-access-token|attendance report/i);
+});
+
+test('Firebase project mismatch is reported safely before calling FCM', async () => {
+  let fetchCalls = 0;
+  SystemSetting.findById = (id) => ({
+    lean: async () => {
+      if (id === FIREBASE_WEB_CONFIG_SETTING) return { value: { ...firebaseWebConfig, projectId: 'another-test-project' } };
+      return null;
+    },
+  });
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return { ok: true, status: 200 };
+  };
+
+  const status = await validateIntegration('firebase_messaging');
+
+  assert.equal(status.status, 'INVALID');
+  assert.equal(status.configured, false);
+  assert.match(status.message, /project IDs do not match/);
+  assert.doesNotMatch(JSON.stringify(status), /attendance-test|another-test-project|private_key/);
+  assert.equal(fetchCalls, 0);
+});
+
+test('FCM verifies non-delivering provider access but stays pending without a saved web config to compare', async () => {
+  let fetchCalls = 0;
+  SystemSetting.findById = () => ({ lean: async () => null });
+  __setIntegrationValidationProviderFactoriesForTests({
+    firebaseAuthFactory: () => ({
+      getClient: async () => ({ getAccessToken: async () => 'firebase-access-token' }),
+    }),
+  });
+  globalThis.fetch = async (url, options) => {
+    fetchCalls += 1;
+    assert.equal(String(url), 'https://fcm.googleapis.com/v1/projects/attendance-test/messages:send');
+    assert.equal(JSON.parse(options.body).validate_only, true);
+    return { ok: true, status: 200 };
+  };
+
+  const status = await validateIntegration('firebase_messaging');
+
+  assert.equal(fetchCalls, 1);
+  assert.equal(status.status, 'PENDING');
+  assert.equal(status.configured, false);
+  assert.match(status.message, /no Admin-saved browser configuration/);
+  assert.match(status.troubleshooting, /frontend VITE_FIREBASE_\*/);
+  assert.doesNotMatch(JSON.stringify(status), /firebase-access-token|private_key|attendance-test/);
+});
+
+test('FCM project not-found errors are safe and the health request cannot deliver a notification', async () => {
+  SystemSetting.findById = (id) => ({
+    lean: async () => id === FIREBASE_WEB_CONFIG_SETTING ? { value: firebaseWebConfig } : null,
+  });
+  __setIntegrationValidationProviderFactoriesForTests({
+    firebaseAuthFactory: () => ({
+      getClient: async () => ({ getAccessToken: async () => 'firebase-access-token' }),
+    }),
+  });
+  globalThis.fetch = async (url, options) => {
+    assert.equal(String(url), 'https://fcm.googleapis.com/v1/projects/attendance-test/messages:send');
+    assert.equal(options.method, 'POST');
+    const request = JSON.parse(options.body);
+    assert.equal(request.validate_only, true);
+    assert.equal(request.message.topic, 'attendance-health-check-no-subscribers');
+    assert.equal(Object.hasOwn(request.message, 'token'), false);
+    return {
+      ok: false,
+      status: 404,
+      json: async () => ({
+        error: {
+          status: 'NOT_FOUND',
+          message: 'provider-private-error-detail',
+        },
+      }),
+    };
+  };
+
+  const status = await validateIntegration('firebase_messaging');
+
+  assert.equal(status.status, 'INVALID');
+  assert.equal(status.configured, true);
+  assert.match(status.message, /could not find the configured Firebase project/);
+  assert.match(status.troubleshooting, /same Google Cloud project/);
+  assert.doesNotMatch(JSON.stringify(status), /provider-private-error-detail|firebase-access-token|attendance-test|private_key/);
+});
+
+test('reCAPTCHA remains pending when only its backend secret is known', async () => {
+  SystemSetting.findById = () => ({ lean: async () => null });
+
+  const status = await validateIntegration('recaptcha');
+
+  assert.equal(status.status, 'PENDING');
+  assert.equal(status.configured, false);
+  assert.match(status.message, /no Admin-saved public site key/);
+  assert.match(status.troubleshooting, /real login CAPTCHA challenge/);
+  assert.doesNotMatch(JSON.stringify(status), /test-only-recaptcha-secret/);
 });
 
 test('Calendar expiry, Firebase authentication failure, provider timeout, network failure, and missing SMTP configuration are classified', async () => {
   SystemSetting.findById = (id) => ({
     lean: async () => {
-      if (id === GOOGLE_CLIENT_ID_SETTING) return { value: googleClientId };
       if (id === FIREBASE_WEB_CONFIG_SETTING) return { value: firebaseWebConfig };
       return null;
     },
   });
   User.findById = () => ({
-    select: async () => ({ googleCalendarRefreshTokenEncrypted: encryptSecret('test-refresh-token') }),
+    select: async () => ({
+      googleCalendarRefreshTokenEncrypted: encryptSecret('test-refresh-token'),
+      googleCalendarOAuthClientId: process.env.GOOGLE_CALENDAR_CLIENT_ID,
+    }),
   });
   __setIntegrationValidationProviderFactoriesForTests({
     oauthClientFactory: () => ({

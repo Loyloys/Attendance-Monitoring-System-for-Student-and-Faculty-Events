@@ -61,7 +61,7 @@ test.describe('Live tracking restoration and admin refresh budget', () => {
     // RESTORATION: a brand-new page for the SAME person must recover that
     // session from the server. Nothing is cleared before this step.
     const restored = await attendee.newPage();
-    await restored.goto('/portal?view=attendance');
+    await restored.goto('/portal?view=dashboard');
     await expect(restored.getByText('Live attendance tracking', { exact: true })).toBeVisible({ timeout: 20_000 });
     // The restored tracker must show the SAME event, not merely some tracker.
     await expect(restored.getByRole('heading', { name: eventName })).toBeVisible();

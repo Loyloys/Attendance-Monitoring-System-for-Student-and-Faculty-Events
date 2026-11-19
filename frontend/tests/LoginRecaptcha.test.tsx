@@ -60,6 +60,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
 });
 
@@ -138,6 +139,25 @@ describe('Login reCAPTCHA', () => {
     expect(screen.getByText(/could not confirm the recaptcha setting/i)).toBeInTheDocument();
     await fillAndSubmit();
     expect(mockLogin).not.toHaveBeenCalled();
+  });
+
+  it('recovers password sign-in when the backend returns after a restart', async () => {
+    vi.useFakeTimers();
+    mockRecaptchaSettings
+      .mockRejectedValueOnce(new Error('Server unavailable'))
+      .mockResolvedValueOnce({ enabled: false, available: true, configured: true });
+
+    renderLogin();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(/could not confirm the recaptcha setting/i)).toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.queryByText(/could not confirm the recaptcha setting/i)).not.toBeInTheDocument();
+
+    await fillAndSubmit();
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(mockLogin).toHaveBeenCalledWith('testuser', 'password123', undefined);
   });
 
   it('does not show a disabled state when the settings response is unavailable', async () => {

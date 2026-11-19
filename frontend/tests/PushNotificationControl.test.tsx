@@ -21,7 +21,7 @@ vi.mock('../src/data/pushNotifications', () => ({
 }));
 
 import { eventApi } from '../src/data/eventApi';
-import { deletePushToken, getPushToken, pushNotificationsConfigured, pushNotificationsSupported } from '../src/data/pushNotifications';
+import { deletePushToken, getPushToken, listenForPushMessages, pushNotificationsConfigured, pushNotificationsSupported } from '../src/data/pushNotifications';
 
 const mockPushStatus = eventApi.pushNotificationStatus as ReturnType<typeof vi.fn>;
 const mockRegister = eventApi.registerPushDevice as ReturnType<typeof vi.fn>;
@@ -30,6 +30,7 @@ const mockSupported = pushNotificationsSupported as ReturnType<typeof vi.fn>;
 const mockWebConfigConfigured = pushNotificationsConfigured as ReturnType<typeof vi.fn>;
 const mockGetToken = getPushToken as ReturnType<typeof vi.fn>;
 const mockDeleteToken = deletePushToken as ReturnType<typeof vi.fn>;
+const mockListen = listenForPushMessages as ReturnType<typeof vi.fn>;
 
 class MockNotification {
   static permission: NotificationPermission = 'default';
@@ -72,6 +73,16 @@ describe('PushNotificationControl', () => {
     expect(MockNotification.requestPermission).toHaveBeenCalledOnce();
     expect(mockRegister).toHaveBeenCalledWith('browser-fcm-token-1234567890');
     expect(screen.getByText(/browser is registered for announcement notifications/)).toBeInTheDocument();
+  });
+
+  it('keeps notification delivery active while hiding the opt-in control outside announcements', async () => {
+    MockNotification.permission = 'granted';
+    render(<PushNotificationControl showControl={false} />);
+    await settle();
+
+    expect(screen.queryByRole('button', { name: /notifications/ })).not.toBeInTheDocument();
+    expect(mockRegister).toHaveBeenCalledWith('browser-fcm-token-1234567890');
+    expect(mockListen).toHaveBeenCalledOnce();
   });
 
   it('unregisters and deletes the browser token when opting out', async () => {

@@ -51,6 +51,41 @@ test('administrator account operations persist in MongoDB without exposing passw
   assert.match(stored.passwordHash, /^pbkdf2_sha256\$/);
 });
 
+test('administrator account edits enforce allowed email domains and numeric phone numbers without changing passwords', async () => {
+  await createUser({ username: 'ADM001', role: 'admin' });
+  const student = await createUser({
+    username: 'STU902', role: 'student', email: 'student902@gmail.com',
+  });
+  student.profile.phone = '09120000002';
+  await student.profile.save();
+  const { agent } = await login('ADM001');
+
+  const revision = { revision: student.user.revision, profileRevision: student.profile.revision };
+  for (const invalid of [
+    { email: 'larnie@jmail.com' },
+    { email: 'student902@buksu.edu.ph' },
+    { contact: '0912abc000' },
+  ]) {
+    const response = await send(agent, 'patch', '/api/admin/users/STU902/', { ...revision, ...invalid });
+    assert.equal(response.status, 400, JSON.stringify(response.body));
+  }
+
+  const passwordChange = await send(agent, 'patch', '/api/admin/users/STU902/', {
+    ...revision, password: 'admin-set-password',
+  });
+  assert.equal(passwordChange.status, 400);
+  assert.match(passwordChange.body.password, /cannot be changed/i);
+
+  const updated = await send(agent, 'patch', '/api/admin/users/STU902/', {
+    ...revision, email: 'student902@student.buksu.edu.ph', contact: '09125550123',
+  });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  assert.equal(updated.body.email, 'student902@student.buksu.edu.ph');
+  assert.equal(updated.body.contact, '09125550123');
+  const stored = await getModels().User.findOne({ accountId: 'STU902' }).select('+passwordHash');
+  assert.match(stored.passwordHash, /^pbkdf2_sha256\$/);
+});
+
 test('administrator registrants endpoint returns registration, profile, and attendance details', async () => {
   const faculty = await createUser({ username: 'FAC001', role: 'faculty' });
   const student = await createUser({ username: 'STU001', role: 'student', name: 'Student One' });
@@ -99,7 +134,8 @@ test('AD002.5: archiving blocks access and preserves the account and attendance 
   const { agent: admin } = await login('ADM001');
   const { agent: studentSession } = await login('STU001');
 
-  const archived = await send(admin, 'post', '/api/admin/users/STU001/archive/', {});
+  assert.equal((await send(admin, 'post', '/api/admin/users/STU001/archive/', { revision: student.user.revision + 1 })).status, 409);
+  const archived = await send(admin, 'post', '/api/admin/users/STU001/archive/', { revision: student.user.revision });
   assert.equal(archived.status, 200, JSON.stringify(archived.body));
   assert.equal(archived.body.status, 'Archived');
   const storedArchive = await getModels().User.findOne({ accountId: 'STU001' }).lean();
@@ -111,7 +147,7 @@ test('AD002.5: archiving blocks access and preserves the account and attendance 
   assert.equal(await getModels().EventAttendance.countDocuments({ attendeeId: student.user._id }), 1);
   assert.equal(await getModels().AuditLog.countDocuments({ action: 'account_archived', targetUserId: student.user._id }), 1);
 
-  const restored = await send(admin, 'post', '/api/admin/users/STU001/restore/', {});
+  const restored = await send(admin, 'post', '/api/admin/users/STU001/restore/', { revision: archived.body.revision });
   assert.equal(restored.status, 200, JSON.stringify(restored.body));
   assert.equal(restored.body.status, 'Active');
   assert.equal((await (await login('STU001')).agent.get('/api/auth/me/')).status, 200);
@@ -130,11 +166,15 @@ test('manual attendance correction and removal use the shared unique attendance 
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const duplicate = await send(agent, 'post', '/api/admin/attendance/', { eventId: event._id, personId: 'STU001', status: 'Present' });
   assert.equal(duplicate.status, 409);
-  const corrected = await send(agent, 'patch', `/api/admin/attendance/${created.body.id}/`, { status: 'present', note: 'Corrected' });
+  const corrected = await send(agent, 'patch', `/api/admin/attendance/${created.body.id}/`, {
+    status: 'present',
+    note: 'Corrected',
+    revision: created.body.revision,
+  });
   assert.equal(corrected.status, 200);
   assert.equal(corrected.body.status, 'Present');
   assert.equal(corrected.body.source, 'Manual correction');
-  assert.equal((await send(agent, 'delete', `/api/admin/attendance/${created.body.id}/`)).status, 204);
+  assert.equal((await send(agent, 'delete', `/api/admin/attendance/${created.body.id}/`, { revision: corrected.body.revision })).status, 204);
   assert.equal(await getModels().EventAttendance.countDocuments({ eventId: event._id }), 0);
 });
 
@@ -155,10 +195,11 @@ test('administrator evaluation forms and responses are MongoDB-backed', async ()
   });
   const updated = await send(agent, 'post', '/api/admin/forms/', { ...form.body, title: 'Updated evaluation' });
   assert.equal(updated.status, 200);
+  assert.equal((await send(agent, 'post', '/api/admin/forms/', { ...form.body, title: 'Stale evaluation' })).status, 409);
   const state = await agent.get('/api/admin/state/');
   assert.equal(state.body.forms[0].title, 'Updated evaluation');
   assert.equal(state.body.responses[0].attendeeName, 'STU001');
-  assert.equal((await send(agent, 'delete', `/api/admin/forms/${form.body.id}/`)).status, 204);
+  assert.equal((await send(agent, 'delete', `/api/admin/forms/${form.body.id}/`, { revision: updated.body.revision })).status, 204);
   assert.equal(await getModels().EvaluationResponse.countDocuments({ formId: form.body.id }), 0);
 });
 

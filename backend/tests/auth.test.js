@@ -178,6 +178,7 @@ test('locks accounts after repeated failed attempts', async () => {
   const locked = await client.post('/api/auth/login/').set('X-CSRFToken', token).send({ identifier: 'STU001', password: 'test-pass-123' });
   assert.equal(locked.status, 429);
   assert.match(locked.body.detail, /Too many failed attempts/);
+  assert.match(locked.headers['retry-after'], /^[1-9]\d*$/);
 });
 
 test('cookie names come from configuration so a test instance cannot collide with the normal app', async () => {

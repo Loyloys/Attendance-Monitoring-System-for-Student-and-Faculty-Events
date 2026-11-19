@@ -15,7 +15,7 @@ async function createArchivedEvent(adminUser, overrides = {}) {
     ...overrides,
   });
   const { agent: admin } = await login(adminUser.accountId);
-  const archived = await send(admin, 'post', `/api/admin/events/${event._id}/archive/`);
+  const archived = await send(admin, 'post', `/api/admin/events/${event._id}/archive/`, { revision: event.revision });
   assert.equal(archived.status, 200, JSON.stringify(archived.body));
   assert.ok((await getModels().Event.findById(event._id).lean()).archivedAt);
   return event;

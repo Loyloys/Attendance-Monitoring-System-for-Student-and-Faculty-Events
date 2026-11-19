@@ -16,6 +16,7 @@ import {
   requiredMinutesFor,
 } from '../utils/attendancePolicy.js';
 import { resolveScannedEvent } from './eventService.js';
+import { recordAudit } from './auditService.js';
 
 /**
  * GST006: the authoritative attendance-tracking service.
@@ -209,7 +210,7 @@ async function syncAttendanceQualification(session, event, now, { ended = false 
   // administrator's decision is never overwritten by this automatic rule.
   await EventAttendance.updateOne(
     { eventId: event._id, attendeeId: session.userId, manualOverride: { $ne: true } },
-    update,
+    { ...update, $inc: { ...(update.$inc || {}), revision: 1 } },
   );
 }
 
@@ -269,6 +270,7 @@ async function syncCheckoutQualification(session, event, now) {
             qualificationReason: QUALIFICATION_REASONS.CHECKOUT_BEFORE_DURATION_MET,
           }),
       },
+      $inc: { revision: 1 },
     },
   );
 }
@@ -289,6 +291,13 @@ async function writeAttendanceRow(user, event, now, observation) {
       locationAccuracyMeters: observation.accuracy,
       locationCapturedAt: observation.capturedAt,
       locationDistanceMeters: observation.distanceMeters,
+    });
+    await recordAudit({
+      actor: user,
+      action: 'attendance_checked_in',
+      targetUser: user,
+      event,
+      detail: `Checked in with ${event.attendanceMethod}. Status: ${now > event.lateCutoff ? 'late' : 'present'}.`,
     });
   } catch (error) {
     if (error.code !== 11000) throw error; // a concurrent scan already wrote it
@@ -550,6 +559,13 @@ export async function checkoutTrackingSession(user, sessionId, now = new Date())
   // judge, because leaving early and never arriving are different facts. Only
   // EVENT END finalizes an insufficient record as absent.
   await syncCheckoutQualification(updated, event, now);
+  await recordAudit({
+    actor: user,
+    action: 'attendance_checked_out',
+    targetUser: user,
+    event,
+    detail: 'Checked out of event attendance tracking.',
+  });
   return serializeSession(updated, event, now);
 }
 

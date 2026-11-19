@@ -23,6 +23,23 @@ const actionLabels: Record<string, string> = {
   event_cancelled: 'Cancelled event',
   event_archived: 'Archived event',
   event_restored: 'Restored event',
+  announcement_created: 'Sent announcement',
+  settings_updated: 'Updated settings',
+  evaluation_form_created: 'Created evaluation form',
+  evaluation_form_updated: 'Updated evaluation form',
+  evaluation_form_deleted: 'Deleted evaluation form',
+  attendance_record_deleted: 'Removed attendance record',
+  event_certificates_issued: 'Issued event certificates',
+  event_qr_rotated: 'Rotated event QR code',
+  event_feedback_submitted: 'Submitted event feedback',
+  attendance_checked_out: 'Checked out',
+  user_signed_out: 'Signed out',
+  google_account_linked: 'Linked Google account',
+  legacy_data_imported: 'Imported legacy data',
+  report_exported: 'Exported report',
+  venue_created: 'Created saved venue',
+  venue_updated: 'Updated saved venue',
+  venue_deleted: 'Deleted saved venue',
 };
 
 function formatDate(value: string) {
@@ -57,7 +74,7 @@ export default function ActivityLogPage() {
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-[#C2410C]">Read-only administrator view</p>
           <h1 className="mt-2 text-3xl font-black text-[#10203B]">Activity Log</h1>
-          <p className="mt-1 text-sm text-[#64748B]">Successful account, event, registration, and attendance actions.</p>
+          <p className="mt-1 text-sm text-[#64748B]">Successful user and administrator actions across accounts, events, announcements, settings, and attendance.</p>
         </div>
         <button type="button" onClick={() => void load()} disabled={loading} className="rounded-xl border border-[#E2E3DF] px-4 py-2 text-sm font-semibold text-[#475569] hover:bg-[#FAF9F5] disabled:opacity-60">
           {loading ? 'Loading…' : 'Refresh'}

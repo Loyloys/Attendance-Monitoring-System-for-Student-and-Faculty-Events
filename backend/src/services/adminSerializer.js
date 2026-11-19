@@ -15,6 +15,8 @@ export function serializeAdminUser(user, { eventRegistrationCount = 0, attendanc
   const approval = approvalStatusOf(user);
   return {
     id: user.accountId,
+    revision: Number.isSafeInteger(user.revision) ? user.revision : 0,
+    profileRevision: Number.isSafeInteger(user.profile.revision) ? user.profile.revision : 0,
     username: user.username,
     name: user.profile.displayName,
     email: user.email || '',
@@ -45,6 +47,7 @@ export function serializeAdminAttendance(record, user, event) {
   const label = (value) => (value ? value[0].toUpperCase() + value.slice(1) : undefined);
   return {
     id: String(record._id),
+    revision: Number.isSafeInteger(record.revision) ? record.revision : 0,
     eventId: record.eventId,
     personId: user.accountId,
     name: user.profile.displayName,

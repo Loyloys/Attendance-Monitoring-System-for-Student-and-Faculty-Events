@@ -14,6 +14,12 @@ import {
   calendarConnectionStatus,
   completeCalendarAuthorization,
 } from '../services/googleCalendarService.js';
+import { googleAuthorizationPurpose } from '../services/googleOAuthService.js';
+import {
+  completeGoogleDriveAuthorization,
+  googleDriveAuthorizationUrl,
+  googleDriveConnectionStatus,
+} from '../services/googleDriveService.js';
 import { User } from '../models/index.js';
 import { issueCsrfToken, rotateCsrfToken } from '../middleware/csrf.js';
 import { ValidationError } from '../utils/errors.js';
@@ -96,6 +102,12 @@ export async function googleCompleteProfile(request, response) {
 
 export async function googleLink(request, response) {
   const user = await linkGoogleIdentity(request, request.body);
+  await recordAudit({
+    actor: request.user,
+    action: 'google_account_linked',
+    targetUser: request.user,
+    detail: 'Linked a Google account.',
+  });
   response.json(serializeAuthUser(user));
 }
 
@@ -106,27 +118,66 @@ export async function googleCalendarAuthorize(request, response) {
 export async function googleCalendarStatus(request, response) {
   const setting = await calendarConnectionStatus(null);
   if (request.user?.profile?.role !== 'admin') {
-    response.json({ enabled: setting.enabled, settingAvailable: setting.settingAvailable });
+    response.json({
+      enabled: setting.enabled,
+      settingAvailable: setting.settingAvailable,
+      calendarIdConfigured: setting.calendarIdConfigured,
+    });
     return;
   }
   const user = await User.findById(request.user._id)
-    .select('+googleCalendarRefreshTokenEncrypted')
+    .select('+googleCalendarRefreshTokenEncrypted +googleCalendarOAuthClientId')
     .lean();
   response.json(await calendarConnectionStatus(user));
 }
 
 export async function googleCalendarCallback(request, response) {
+  const purpose = googleAuthorizationPurpose(request, request.query.state);
+  const driveAttempt = purpose === 'drive'
+    || (!purpose && Object.values(request.session?.googleAuthorizationStates || {}).includes('drive'));
   try {
+    if (purpose === 'drive') {
+      await completeGoogleDriveAuthorization(request, request.query.code, request.query.state);
+      await recordAudit({ actor: request.user, action: 'settings_updated', detail: 'Connected Google Drive.' });
+      response.redirect(googleDriveConnectionUrl('connected'));
+      return;
+    }
     await completeCalendarAuthorization(request, request.query.code, request.query.state);
+    await recordAudit({ actor: request.user, action: 'settings_updated', detail: 'Connected Google Calendar.' });
     response.redirect(calendarConnectionErrorUrl('connected'));
   } catch (error) {
     // The callback must not expose provider errors, authorization codes, or
     // encrypted credentials in the browser response.
-    response.redirect(calendarConnectionErrorUrl('error'));
+    response.redirect(driveAttempt ? googleDriveConnectionUrl('error') : calendarConnectionErrorUrl('error'));
   }
 }
 
-export function logout(request, response) {
+function googleDriveConnectionUrl(status) {
+  const target = new URL('/admin/settings', env.publicAppUrl || 'http://localhost:5173');
+  target.searchParams.set('googleDrive', status);
+  return target.toString();
+}
+
+export async function googleDriveAuthorize(request, response) {
+  response.redirect(await googleDriveAuthorizationUrl(request));
+}
+
+export async function googleDriveStatus(request, response) {
+  const user = await User.findById(request.user._id)
+    .select('+googleDriveRefreshTokenEncrypted +googleDriveOAuthClientId')
+    .lean();
+  response.json(await googleDriveConnectionStatus(user));
+}
+
+export async function logout(request, response) {
+  if (request.user) {
+    await recordAudit({
+      actor: request.user,
+      action: 'user_signed_out',
+      targetUser: request.user,
+      detail: 'Signed out.',
+    });
+  }
   request.session.destroy(() => {
     // Both names come from configuration, so a test instance clears its own
     // cookies and leaves the normal app's session on this browser intact.

@@ -38,7 +38,7 @@ async function feedbackForEvent(adminPage: Page, eventId: string) {
  * `POST /api/events/:id/feedback/`, which writes an `EventFeedback` row. That
  * write was always correct - the row really was stored - but NO administrator
  * route ever read that collection, so `GET /admin/state/` carried no feedback
- * and the "Feedback & evaluations" screen could not show it. A person who
+ * and the "Event feedback" screen could not show it. A person who
  * submitted feedback was told it had been received and then, correctly from
  * their side, could not find it. The form closing and the success message were
  * never evidence of anything the admin could see, which is exactly why this
@@ -120,7 +120,9 @@ test.describe('Student feedback reaches the administrator workspace', () => {
 
     // --- 3. The administrator's own screen shows it, for the RIGHT event -----
     await adminPage.goto('/admin/feedback');
-    await expect(adminPage.getByRole('heading', { name: 'Feedback & evaluations' })).toBeVisible();
+    await expect(adminPage.getByRole('heading', { name: 'Event feedback' })).toBeVisible();
+    await expect(adminPage.getByRole('heading', { name: 'Form builder' })).toHaveCount(0);
+    await expect(adminPage.getByRole('button', { name: 'New form' })).toHaveCount(0);
     const picker = adminPage.getByLabel('Select event feedback');
     await expect(picker).toBeVisible();
     await picker.selectOption({ label: eventName });

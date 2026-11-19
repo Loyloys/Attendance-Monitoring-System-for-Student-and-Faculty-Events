@@ -1,9 +1,16 @@
 import { Router } from 'express';
+import express from 'express';
 import * as controller from '../controllers/adminController.js';
 import { requireAuthentication } from '../middleware/authentication.js';
 import { requireAdmin } from '../middleware/admin.js';
 import { requireAdminSettingsAccess, requireAdminSettingsChange } from '../middleware/adminSettingsAccess.js';
-import { adminSettingsPinLimiter, emailActionLimiter, integrationValidationLimiter } from '../middleware/rateLimits.js';
+import {
+  adminSettingsPinLimiter,
+  attendanceWriteLimiter,
+  driveUploadLimiter,
+  emailActionLimiter,
+  integrationValidationLimiter,
+} from '../middleware/rateLimits.js';
 import { asyncRoute } from '../utils/errors.js';
 
 const router = Router();
@@ -24,11 +31,17 @@ router.get('/admin/state/', asyncRoute(controller.state));
 router.get('/admin/audit-log/', asyncRoute(controller.auditLog));
 router.get('/admin/settings/google-oauth/', asyncRoute(controller.googleOAuthSettings));
 router.put('/admin/settings/google-oauth/', requireAdminSettingsChange, asyncRoute(controller.updateGoogleOAuthSettings));
+router.get('/admin/settings/google-client-id/:provider/', asyncRoute(controller.googleClientIdSettings));
+router.put('/admin/settings/google-client-id/:provider/', requireAdminSettingsChange, asyncRoute(controller.updateGoogleClientIdSettings));
+router.delete('/admin/settings/google-client-id/:provider/', requireAdminSettingsChange, asyncRoute(controller.resetGoogleClientIdSettings));
 router.put('/admin/settings/recaptcha/', requireAdminSettingsChange, asyncRoute(controller.updateRecaptchaSettings));
 router.get('/admin/settings/map-picker/', asyncRoute(controller.mapPickerSettings));
 router.put('/admin/settings/map-picker/', requireAdminSettingsChange, asyncRoute(controller.updateMapPickerSettings));
 router.get('/admin/settings/google-calendar/', asyncRoute(controller.googleCalendarSettings));
 router.put('/admin/settings/google-calendar/', requireAdminSettingsChange, asyncRoute(controller.updateGoogleCalendarSettings));
+router.get('/admin/settings/google-drive/', asyncRoute(controller.googleDriveSettings));
+router.put('/admin/settings/google-drive/', requireAdminSettingsChange, asyncRoute(controller.updateGoogleDriveSettings));
+router.post('/admin/settings/google-drive/reset/', requireAdminSettingsChange, asyncRoute(controller.resetGoogleDriveSettings));
 router.get('/admin/settings/push-notifications/', asyncRoute(controller.pushNotificationsSettings));
 router.put('/admin/settings/push-notifications/', requireAdminSettingsChange, asyncRoute(controller.updatePushNotificationsSettings));
 router.get('/admin/announcements/', asyncRoute(controller.adminAnnouncements));
@@ -52,9 +65,18 @@ router.get('/admin/users/:accountId/registrations/', asyncRoute(controller.userR
 router.post('/admin/users/:accountId/archive/', asyncRoute(controller.archiveUser));
 router.post('/admin/users/:accountId/restore/', asyncRoute(controller.restoreUser));
 router.route('/admin/users/:accountId/').patch(asyncRoute(controller.updateUser)).delete(asyncRoute(controller.deleteUser));
-router.post('/admin/attendance/', asyncRoute(controller.createAttendance));
-router.route('/admin/attendance/:recordId/').patch(asyncRoute(controller.updateAttendance)).delete(asyncRoute(controller.removeAttendance));
+router.post('/admin/attendance/', attendanceWriteLimiter, asyncRoute(controller.createAttendance));
+router.route('/admin/attendance/:recordId/')
+  .patch(attendanceWriteLimiter, asyncRoute(controller.updateAttendance))
+  .delete(attendanceWriteLimiter, asyncRoute(controller.removeAttendance));
 router.post('/admin/forms/', asyncRoute(controller.createOrUpdateForm));
 router.delete('/admin/forms/:formId/', asyncRoute(controller.removeForm));
+router.post('/admin/reports/export-log/', asyncRoute(controller.logAdminReportExport));
+router.post(
+  '/admin/reports/google-drive/:reportType/',
+  driveUploadLimiter,
+  express.raw({ type: 'application/pdf', limit: '10mb' }),
+  asyncRoute(controller.saveAdminReportToGoogleDrive),
+);
 
 export default router;

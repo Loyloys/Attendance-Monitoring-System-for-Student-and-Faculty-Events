@@ -5,6 +5,8 @@ export type AttendanceMethod = 'qr' | 'barcode' | 'rfid';
 
 export interface AuthUser {
   id: string;
+  revision: number;
+  profileRevision: number;
   username: string;
   name: string;
   email: string;

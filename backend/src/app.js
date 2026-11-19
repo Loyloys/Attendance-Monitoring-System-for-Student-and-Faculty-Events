@@ -10,21 +10,64 @@ import { csrfProtection } from './middleware/csrf.js';
 import { loadAuthentication } from './middleware/authentication.js';
 import { originGuard, securityHeaders } from './middleware/security.js';
 import { errorHandler, notFound } from './middleware/errors.js';
-import { apiLimiter } from './middleware/rateLimits.js';
+import {
+  apiLimiter,
+  configureRateLimitCollection,
+  trafficMetricsMiddleware,
+} from './middleware/rateLimits.js';
 import { LOCATION_POLICY } from './utils/domain.js';
 import apiRoutes from './routes/index.js';
+
+function requestLogGroup(request) {
+  const path = request.path || '';
+  if (path.startsWith('/api/auth/login/')) return 'auth-login';
+  if (path.startsWith('/api/auth/email/') || path.startsWith('/api/auth/password/')) return 'auth-email';
+  if (path.startsWith('/api/auth/google/')) return 'google-auth';
+  if (path.startsWith('/api/attendance/') || path.includes('/registrations/')) return 'attendance';
+  if (path.startsWith('/api/reports/') || path.startsWith('/api/certificates/')) return 'reports';
+  if (path.startsWith('/api/admin/reports/google-drive/')) return 'drive-upload';
+  if (path.includes('/settings/integrations/')) return 'integration-validation';
+  if (path.startsWith('/api/admin/')) return 'admin';
+  if (path.startsWith('/api/events/')) return 'events';
+  if (path === '/api/health/') return 'health';
+  return 'api-other';
+}
 
 export async function createApp() {
   const app = express();
   const sessionClient = new MongoClient(env.mongoUri);
-  await sessionClient.connect();
+  let sessionStoreReady = false;
+  sessionClient.on('topologyDescriptionChanged', (event) => {
+    const isAvailable = !['Unknown', 'ReplicaSetNoPrimary'].includes(event.newDescription.type);
+    if (sessionStoreReady !== isAvailable) {
+      console[isAvailable ? 'info' : 'warn'](
+        `Session-store MongoDB ${isAvailable ? 'connection available' : 'connection unavailable'}.`,
+      );
+      sessionStoreReady = isAvailable;
+    }
+  });
+  try {
+    await sessionClient.connect();
+    await configureRateLimitCollection(sessionClient.db().collection('traffic_limit_counters'));
+  } catch (error) {
+    try {
+      await sessionClient.close();
+    } catch (closeError) {
+      const code = closeError?.code || closeError?.cause?.code;
+      console.error(
+        `Could not close the failed session-store MongoDB client `
+        + `(${code ? `${closeError?.name || 'MongoDB error'}, ${code}` : closeError?.name || 'MongoDB error'}).`,
+      );
+    }
+    throw error;
+  }
   const mongoStore = MongoStore.create({
     client: sessionClient,
     collectionName: env.sessionCollection,
     ttl: 8 * 60 * 60,
     autoRemove: 'native',
   });
-  app.set('trust proxy', 1);
+  app.set('trust proxy', env.trustedProxyAddresses.length ? env.trustedProxyAddresses : false);
   app.disable('x-powered-by');
   app.use(helmet({
     crossOriginResourcePolicy: { policy: 'same-site' },
@@ -59,7 +102,10 @@ export async function createApp() {
     crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
   }));
   app.use(securityHeaders);
-  app.use(morgan(env.isProduction ? 'combined' : 'dev', { skip: (request) => request.path === '/api/health/' }));
+  morgan.token('request-group', requestLogGroup);
+  app.use(morgan(':method :request-group :status :response-time ms', {
+    skip: (request) => request.path === '/api/health/',
+  }));
   app.use(express.json({ limit: '1mb', strict: true }));
   app.use(cookieParser());
   app.use(session({
@@ -78,7 +124,7 @@ export async function createApp() {
     },
   }));
   app.use(originGuard);
-  app.use('/api', apiLimiter, csrfProtection, loadAuthentication);
+  app.use('/api', loadAuthentication, trafficMetricsMiddleware, apiLimiter, csrfProtection);
   // The label and the cookie names are public: the first so the frontend can
   // label a test instance honestly, the second so it can read the CSRF cookie
   // this instance actually issues.

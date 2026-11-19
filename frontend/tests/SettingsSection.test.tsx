@@ -10,6 +10,9 @@ vi.mock('../src/data/eventApi', () => ({
     googleOAuthSettings: vi.fn(),
     googleConfig: vi.fn(),
     updateGoogleOAuthSettings: vi.fn(),
+    googleClientIdSettings: vi.fn(),
+    updateGoogleClientId: vi.fn(),
+    resetGoogleClientId: vi.fn(),
     recaptchaSettings: vi.fn(),
     updateRecaptchaSettings: vi.fn(),
     mapPickerSettings: vi.fn(),
@@ -18,6 +21,10 @@ vi.mock('../src/data/eventApi', () => ({
     googleCalendarSettings: vi.fn(),
     updateGoogleCalendarSettings: vi.fn(),
     googleCalendarAuthorizeUrl: vi.fn(),
+    googleDriveSettings: vi.fn(),
+    updateGoogleDriveSettings: vi.fn(),
+    resetGoogleDriveSettings: vi.fn(),
+    googleDriveAuthorizeUrl: vi.fn(),
     pushNotificationSettings: vi.fn(),
     updatePushNotificationSettings: vi.fn(),
     saveFirebaseWebConfig: vi.fn(),
@@ -32,10 +39,14 @@ vi.mock('../src/data/eventApi', () => ({
 }));
 
 import { eventApi } from '../src/data/eventApi';
+import { serializeFirebaseWebConfig } from '../src/data/firebaseWebConfig';
 
 const mockGoogleOAuthSettings = eventApi.googleOAuthSettings as ReturnType<typeof vi.fn>;
 const mockGoogleConfig = eventApi.googleConfig as ReturnType<typeof vi.fn>;
 const mockUpdateGoogleOAuthSettings = eventApi.updateGoogleOAuthSettings as ReturnType<typeof vi.fn>;
+const mockGoogleClientIdSettings = eventApi.googleClientIdSettings as ReturnType<typeof vi.fn>;
+const mockUpdateGoogleClientId = eventApi.updateGoogleClientId as ReturnType<typeof vi.fn>;
+const mockResetGoogleClientId = eventApi.resetGoogleClientId as ReturnType<typeof vi.fn>;
 const mockRecaptchaSettings = eventApi.recaptchaSettings as ReturnType<typeof vi.fn>;
 const mockUpdateRecaptchaSettings = eventApi.updateRecaptchaSettings as ReturnType<typeof vi.fn>;
 const mockMapPickerSettings = eventApi.mapPickerSettings as ReturnType<typeof vi.fn>;
@@ -43,6 +54,10 @@ const mockUpdateMapPickerSettings = eventApi.updateMapPickerSettings as ReturnTy
 const mockGoogleCalendarStatus = eventApi.googleCalendarStatus as ReturnType<typeof vi.fn>;
 const mockGoogleCalendarAuthorizeUrl = eventApi.googleCalendarAuthorizeUrl as ReturnType<typeof vi.fn>;
 const mockUpdateGoogleCalendarSettings = eventApi.updateGoogleCalendarSettings as ReturnType<typeof vi.fn>;
+const mockGoogleDriveSettings = eventApi.googleDriveSettings as ReturnType<typeof vi.fn>;
+const mockUpdateGoogleDriveSettings = eventApi.updateGoogleDriveSettings as ReturnType<typeof vi.fn>;
+const mockResetGoogleDriveSettings = eventApi.resetGoogleDriveSettings as ReturnType<typeof vi.fn>;
+const mockGoogleDriveAuthorizeUrl = eventApi.googleDriveAuthorizeUrl as ReturnType<typeof vi.fn>;
 const mockPushNotificationSettings = eventApi.pushNotificationSettings as ReturnType<typeof vi.fn>;
 const mockUpdatePushNotificationSettings = eventApi.updatePushNotificationSettings as ReturnType<typeof vi.fn>;
 const mockSaveFirebaseWebConfig = eventApi.saveFirebaseWebConfig as ReturnType<typeof vi.fn>;
@@ -63,6 +78,11 @@ const firebaseWebConfig = {
   appId: '1:696332399690:web:ccd6602a07a1978b4422b3',
   vapidKey: 'BFDmIchOfLp8j3oZ6drOef3so9oilBl8N8gMlHTdtizj9GTT9e8BMHuBy_mMpg8b2NtwisdIsFJZ6nNZW-aaNVQ',
 };
+const googleClientIds = {
+  signin: '1234567890-signin.apps.googleusercontent.com',
+  drive: '9876543210-drive.apps.googleusercontent.com',
+  calendar: '2468013579-calendar.apps.googleusercontent.com',
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -82,6 +102,7 @@ beforeEach(() => {
   mockValidateAllIntegrations.mockResolvedValue([
     'google_oauth',
     'google_calendar',
+    'google_drive',
     'firebase_messaging',
     'recaptcha',
     'smtp',
@@ -96,9 +117,18 @@ beforeEach(() => {
     troubleshooting: 'No action required.',
   })));
   // Default: settings available and disabled
-  mockGoogleOAuthSettings.mockResolvedValue({ enabled: false, available: true, clientId: '1234567890-test.apps.googleusercontent.com' });
+  mockGoogleOAuthSettings.mockResolvedValue({ enabled: false, available: true, configured: true });
   mockGoogleConfig.mockResolvedValue({ configurationAvailable: true, enabled: true, clientId: 'test-client-id', mode: 'institutional', settingAvailable: true, settingEnabled: true, clientIdPresent: true, policy: 'open' });
   mockUpdateGoogleOAuthSettings.mockResolvedValue({ enabled: false, available: true });
+  mockGoogleClientIdSettings.mockImplementation(async (provider: keyof typeof googleClientIds) => ({
+    provider, clientId: googleClientIds[provider], available: true, source: 'environment', overridden: false,
+  }));
+  mockUpdateGoogleClientId.mockImplementation(async (provider: keyof typeof googleClientIds, clientId: string) => ({
+    provider, clientId, available: true, source: 'admin', overridden: true,
+  }));
+  mockResetGoogleClientId.mockImplementation(async (provider: keyof typeof googleClientIds) => ({
+    provider, clientId: googleClientIds[provider], available: true, source: 'environment', overridden: false,
+  }));
   mockRecaptchaSettings.mockResolvedValue({ enabled: false, available: true, configured: true });
   mockUpdateRecaptchaSettings.mockResolvedValue({ enabled: false, available: true });
   mockMapPickerSettings.mockResolvedValue({ enabled: false, available: true, tileProviderKeyConfigured: false });
@@ -107,9 +137,15 @@ beforeEach(() => {
     available: true,
     tileProviderKeyConfigured: Boolean(tileProviderApiKey),
   }));
-  mockGoogleCalendarStatus.mockResolvedValue({ configured: true, connected: false, enabled: true, settingAvailable: true, missing: [] });
+  mockGoogleCalendarStatus.mockResolvedValue({ configured: true, calendarIdConfigured: true, connected: false, reconnectRequired: false, enabled: true, settingAvailable: true, missing: [] });
   mockUpdateGoogleCalendarSettings.mockResolvedValue({ enabled: false, available: true });
   mockGoogleCalendarAuthorizeUrl.mockReturnValue('/api/auth/google/calendar/authorize/');
+  mockGoogleDriveSettings.mockResolvedValue({ configured: true, connected: false, reconnectRequired: false, enabled: false, settingAvailable: true, missing: [] });
+  mockUpdateGoogleDriveSettings.mockImplementation(async (enabled: boolean) => ({
+    configured: true, connected: false, reconnectRequired: false, enabled, settingAvailable: true, missing: [],
+  }));
+  mockResetGoogleDriveSettings.mockResolvedValue({ configured: true, connected: false, reconnectRequired: false, enabled: false, settingAvailable: true, missing: [] });
+  mockGoogleDriveAuthorizeUrl.mockReturnValue('/api/auth/google/drive/authorize/');
   mockPushNotificationSettings.mockResolvedValue({
     enabled: false,
     available: true,
@@ -139,6 +175,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState({}, '', '/');
 });
 
 async function renderSettings() {
@@ -205,9 +242,10 @@ describe('SettingsSection', () => {
     // Map Picker card
     expect(screen.getByText('Leaflet venue map picker')).toBeInTheDocument();
     expect(screen.getByText('Google Calendar')).toBeInTheDocument();
+    expect(screen.getByText('Google Drive attendance reports')).toBeInTheDocument();
     expect(screen.getByText('Firebase Cloud Messaging')).toBeInTheDocument();
     expect(screen.getByLabelText('Enable Firebase Cloud Messaging')).not.toBeChecked();
-    expect(screen.getByText('Not connected')).toBeInTheDocument();
+    expect(screen.getAllByText(/Authorization: Not connected/)).toHaveLength(2);
     expect(screen.getByLabelText('Enable Google Calendar')).toBeChecked();
     expect(screen.getByRole('link', { name: 'Connect Google Calendar' })).toHaveAttribute(
       'href',
@@ -232,6 +270,7 @@ describe('SettingsSection', () => {
     expect(dialog).toBeInTheDocument();
     expect(dialog).toHaveAttribute('aria-modal', 'true');
     expect(screen.getByText('Google reCAPTCHA')).toBeInTheDocument();
+    expect(screen.getByText('Google Drive')).toBeInTheDocument();
     expect(document.body.style.overflow).toBe('hidden');
 
     fireEvent.keyDown(document, { key: 'Escape' });
@@ -247,7 +286,7 @@ describe('SettingsSection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Validate All' }));
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(mockValidateAllIntegrations).toHaveBeenCalledOnce();
-    expect(screen.getByRole('status')).toHaveTextContent('6 passed');
+    expect(screen.getByRole('status')).toHaveTextContent('7 passed');
 
     fireEvent.click(screen.getAllByRole('button', { name: 'Validate' })[0]);
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
@@ -265,6 +304,74 @@ describe('SettingsSection', () => {
     expect(mockUpdateGoogleCalendarSettings).toHaveBeenCalledWith(false);
     expect(calendarCheckbox).not.toBeChecked();
     expect(screen.getByText(/tokens, and Calendar events were preserved/)).toBeInTheDocument();
+  });
+
+  it('explains how to configure the shared institutional Calendar when its ID is missing', async () => {
+    mockGoogleCalendarStatus.mockResolvedValue({
+      configured: true,
+      calendarIdConfigured: false,
+      connected: false,
+      reconnectRequired: false,
+      enabled: true,
+      settingAvailable: true,
+      missing: [],
+    });
+
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    const configurationWarning = screen.getByRole('status');
+    expect(configurationWarning).toHaveTextContent('GOOGLE_CALENDAR_ID');
+    expect(configurationWarning).toHaveTextContent('@buksu.edu.ph');
+    expect(configurationWarning).toHaveTextContent('not synced to an Admin’s private calendar');
+  });
+
+  it('enables and disables Google Drive report uploads', async () => {
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const driveCheckbox = screen.getByLabelText('Enable Google Drive report uploads');
+    expect(driveCheckbox).not.toBeChecked();
+    expect(screen.getByRole('link', { name: 'Connect Google Drive' })).toHaveAttribute(
+      'href',
+      '/api/auth/google/drive/authorize/',
+    );
+
+    fireEvent.click(driveCheckbox);
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockUpdateGoogleDriveSettings).toHaveBeenCalledWith(true);
+    expect(mockValidateIntegration).toHaveBeenCalledWith('google_drive');
+    expect(driveCheckbox).toBeChecked();
+    expect(screen.getByText(/uploads are enabled/)).toBeInTheDocument();
+
+    fireEvent.click(driveCheckbox);
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockUpdateGoogleDriveSettings).toHaveBeenLastCalledWith(false);
+    expect(driveCheckbox).not.toBeChecked();
+  });
+
+  it('resets Drive without affecting Calendar settings', async () => {
+    mockGoogleDriveSettings.mockResolvedValue({ configured: true, connected: true, reconnectRequired: false, enabled: true, settingAvailable: true, missing: [] });
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    fireEvent.click(screen.getByRole('button', { name: 'Reset / Disconnect Google Drive' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockResetGoogleDriveSettings).toHaveBeenCalledOnce();
+    expect(mockValidateIntegration).toHaveBeenCalledWith('google_drive');
+    expect(screen.getByLabelText('Enable Google Drive report uploads')).not.toBeChecked();
+    expect(screen.getByText(/this Admin’s saved Drive authorization was removed/)).toBeInTheDocument();
+    expect(mockUpdateGoogleCalendarSettings).not.toHaveBeenCalled();
+  });
+
+  it('shows a clear authorization error after Google redirects back from a failed Drive connection', async () => {
+    window.history.replaceState({}, '', '/admin/settings?googleDrive=error');
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(screen.getByRole('alert')).toHaveTextContent('Google Drive authorization could not be completed');
+    expect(screen.queryByRole('status', { name: /Google Drive authorization could not be completed/ })).not.toBeInTheDocument();
+    expect(window.location.search).toBe('');
   });
 
   it('enables and disables Firebase Cloud Messaging from settings', async () => {
@@ -303,9 +410,27 @@ describe('SettingsSection', () => {
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(mockSaveFirebaseWebConfig).toHaveBeenCalledWith(firebaseWebConfig);
+    expect(mockValidateIntegration).toHaveBeenCalledWith('firebase_messaging');
     expect(screen.getByText(/Firebase web configuration saved/)).toBeInTheDocument();
+    expect(screen.getByText(/Firebase Cloud Messaging: VALID/)).toBeInTheDocument();
     expect(screen.getByText(/Firebase web configuration is saved/)).toBeInTheDocument();
     expect(screen.queryByLabelText(/Firebase (Web API key|project ID|messaging sender ID)/)).not.toBeInTheDocument();
+  });
+
+  it('keeps saved Firebase input after a failed health refresh and does not display raw errors', async () => {
+    mockValidateIntegration.mockRejectedValue(new Error('private-health-error-value'));
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const configInput = screen.getByLabelText('Firebase Web Configuration');
+    const configValue = JSON.stringify(firebaseWebConfig);
+    fireEvent.change(configInput, { target: { value: configValue } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Firebase web configuration' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(configInput).toHaveValue(configValue);
+    expect(screen.getByRole('status')).toHaveTextContent('Firebase Cloud Messaging: CONNECTION_ERROR');
+    expect(document.body).not.toHaveTextContent('private-health-error-value');
   });
 
   it('validates required Firebase web configuration before saving', async () => {
@@ -329,55 +454,120 @@ describe('SettingsSection', () => {
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(mockResetFirebaseWebConfig).toHaveBeenCalledOnce();
+    expect(mockValidateIntegration).toHaveBeenCalledWith('firebase_messaging');
+    expect(screen.getByLabelText('Firebase Web Configuration')).toHaveValue(serializeFirebaseWebConfig({
+      apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
+      authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+      projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
+      storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+      messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+      appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
+      vapidKey: import.meta.env.VITE_FIREBASE_VAPID_KEY || '',
+    }));
     expect(screen.getByText(/Firebase web configuration reset/)).toBeInTheDocument();
   });
 
-  it('saves the Google OAuth client ID from the settings card', async () => {
+  it('resets only FCM delivery and preserves the browser configuration', async () => {
+    mockPushNotificationSettings.mockResolvedValue({
+      enabled: true,
+      available: true,
+      configured: true,
+      firebaseWebConfig,
+      firebaseWebConfigConfigured: true,
+      firebaseWebConfigAvailable: true,
+    });
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    const clientIdInput = screen.getByLabelText('Google OAuth client ID');
-    expect(clientIdInput).toHaveAttribute('type', 'password');
-    fireEvent.change(clientIdInput, { target: { value: '9876543210-new.apps.googleusercontent.com' } });
-    fireEvent.click(screen.getAllByRole('button', { name: 'Save client ID' })[0]);
+    const configInput = screen.getByLabelText('Firebase Web Configuration');
+    const savedConfig = (configInput as HTMLInputElement).value;
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Firebase Cloud Messaging to default' }));
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(mockUpdateGoogleOAuthSettings).toHaveBeenCalledWith(false, '9876543210-new.apps.googleusercontent.com');
+
+    expect(mockUpdatePushNotificationSettings).toHaveBeenCalledWith(false);
+    expect(mockResetFirebaseWebConfig).not.toHaveBeenCalled();
+    expect(mockValidateIntegration).toHaveBeenCalledWith('firebase_messaging');
+    expect(screen.getByLabelText('Enable Firebase Cloud Messaging')).not.toBeChecked();
+    expect(configInput).toHaveValue(savedConfig);
   });
 
-  it('saves the Calendar client ID through the shared Google OAuth setting', async () => {
+  it('saves and resets masked Google client IDs independently for each provider', async () => {
+    mockUpdateGoogleOAuthSettings.mockResolvedValue({ enabled: true, available: true });
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    const clientIdInput = screen.getByLabelText('Google Calendar client ID');
-    expect(clientIdInput).toHaveAttribute('type', 'password');
-    fireEvent.change(clientIdInput, { target: { value: '9876543210-calendar.apps.googleusercontent.com' } });
-    fireEvent.click(screen.getAllByRole('button', { name: 'Save client ID' })[1]);
+
+    const overrides = {
+      signin: '1111111111-admin-signin.apps.googleusercontent.com',
+      drive: '2222222222-admin-drive.apps.googleusercontent.com',
+      calendar: '3333333333-admin-calendar.apps.googleusercontent.com',
+    };
+    for (const provider of ['signin', 'drive', 'calendar'] as const) {
+      const label = provider === 'signin' ? 'Google Sign-in' : `Google ${provider[0].toUpperCase()}${provider.slice(1)}`;
+      const input = screen.getByLabelText(`${label} client ID`);
+      expect(input).toHaveAttribute('type', 'password');
+      fireEvent.change(input, { target: { value: overrides[provider] } });
+      fireEvent.click(screen.getByRole('button', { name: `Save ${label} client ID` }));
+      await approveSettingsChange();
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(mockUpdateGoogleClientId).toHaveBeenLastCalledWith(provider, overrides[provider]);
+      expect(screen.queryByText(overrides[provider])).not.toBeInTheDocument();
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Google Drive client ID to default' }));
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(mockUpdateGoogleOAuthSettings).toHaveBeenCalledWith(false, '9876543210-calendar.apps.googleusercontent.com');
+    expect(mockResetGoogleClientId).toHaveBeenCalledOnce();
+    expect(mockResetGoogleClientId).toHaveBeenCalledWith('drive');
+    expect(screen.getByLabelText('Google Drive client ID')).toHaveValue(googleClientIds.drive);
+    expect(screen.getByLabelText('Google Sign-in client ID')).toHaveValue(overrides.signin);
+    expect(screen.getByLabelText('Google Calendar client ID')).toHaveValue(overrides.calendar);
+    expect(mockUpdateGoogleOAuthSettings).not.toHaveBeenCalled();
+
+    expect(screen.getByText(/CUSTOM_GOOGLE_CLIENT_ID/)).toBeInTheDocument();
+    expect(screen.getByText(/GOOGLE_DRIVE_CLIENT_ID/)).toBeInTheDocument();
+    expect(screen.getByText(/GOOGLE_CALENDAR_CLIENT_ID/)).toBeInTheDocument();
   });
 
-  it('resets Google OAuth to disabled and the server client ID default', async () => {
+  it('keeps a Client ID editable after its initial settings request fails', async () => {
+    mockGoogleClientIdSettings.mockRejectedValueOnce(new Error('Not found.'));
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    fireEvent.click(screen.getByRole('button', { name: 'Reset Google OAuth to default' }));
+
+    const input = screen.getByLabelText('Google Sign-in client ID');
+    expect(screen.getByRole('alert')).toHaveTextContent('running backend does not expose');
+    expect(input).toBeEnabled();
+    fireEvent.change(input, { target: { value: '4444444444-entered-signin.apps.googleusercontent.com' } });
+    expect(input).toHaveValue('4444444444-entered-signin.apps.googleusercontent.com');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Google Sign-in client ID' }));
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(mockUpdateGoogleOAuthSettings).toHaveBeenCalledWith(false, '');
-    expect(screen.getByLabelText('Enable Google OAuth')).not.toBeChecked();
-    expect(screen.getByText(/Google OAuth was reset to defaults/)).toBeInTheDocument();
+
+    expect(mockUpdateGoogleClientId).toHaveBeenCalledWith(
+      'signin',
+      '4444444444-entered-signin.apps.googleusercontent.com',
+    );
   });
 
-  it('resets Google Calendar to enabled and the server client ID default', async () => {
+  it('keeps provider authorization readiness independent in Settings', async () => {
+    mockGoogleDriveSettings.mockResolvedValue({
+      configured: true, connected: false, reconnectRequired: true, enabled: true, settingAvailable: true, missing: [],
+    });
+    mockGoogleCalendarStatus.mockResolvedValue({
+      configured: true, connected: true, reconnectRequired: false, enabled: true, settingAvailable: true, missing: [],
+    });
+    mockIntegrationStatuses.mockResolvedValue([
+      { provider: 'google_oauth', status: 'PENDING', configured: true, message: 'Sign-in unverified.' },
+      { provider: 'google_calendar', status: 'VALID', configured: true, message: 'Calendar verified.' },
+      { provider: 'google_drive', status: 'EXPIRED', configured: true, message: 'Drive reconnect needed.' },
+    ]);
+
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    fireEvent.click(screen.getByRole('button', { name: 'Reset Google Calendar to default' }));
-    await approveSettingsChange();
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    await approveSettingsChange();
-    expect(mockUpdateGoogleOAuthSettings).toHaveBeenCalledWith(false, '');
-    expect(mockUpdateGoogleCalendarSettings).toHaveBeenCalledWith(true);
-    expect(screen.getByLabelText('Enable Google Calendar')).toBeChecked();
-    expect(screen.getByText(/Google Calendar was reset to defaults/)).toBeInTheDocument();
+    expect(screen.getByText(/Authorization verification:/)).toBeInTheDocument();
+    expect(screen.getByText(/Authorization: Verified/)).toBeInTheDocument();
+    expect(screen.getAllByText(/Authorization: Reconnect required/)).toHaveLength(1);
+    expect(screen.getByRole('link', { name: 'Reconnect Google Drive' })).toBeInTheDocument();
   });
 
   it('saves reCAPTCHA enabled state', async () => {
@@ -414,6 +604,31 @@ describe('SettingsSection', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(false, 'test-public-site-key');
     expect(screen.getByRole('status')).toHaveTextContent('reCAPTCHA site key saved.');
+    expect(mockValidateIntegration).toHaveBeenCalledWith('recaptcha');
+  });
+
+  it('keeps an invalid reCAPTCHA key available for correction and reports the provider result', async () => {
+    mockValidateIntegration.mockImplementation(async (provider: string) => ({
+      provider,
+      status: provider === 'recaptcha' ? 'INVALID' : 'VALID',
+      configured: true,
+      message: provider === 'recaptcha' ? 'Google rejected the configuration.' : 'Provider check passed.',
+      lastChecked: new Date().toISOString(),
+      nextCheck: new Date(Date.now() + 60_000).toISOString(),
+      troubleshooting: 'Check the provider configuration.',
+    }));
+
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const input = screen.getByLabelText('reCAPTCHA site key');
+    fireEvent.change(input, { target: { value: 'changed-public-site-key' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save site key' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(input).toHaveValue('changed-public-site-key');
+    expect(screen.getByRole('status')).toHaveTextContent('reCAPTCHA: INVALID');
+    expect(screen.getByRole('status')).toHaveClass('bg-amber-50');
   });
 
   it('resets reCAPTCHA to disabled and frontend site-key defaults', async () => {
@@ -424,7 +639,9 @@ describe('SettingsSection', () => {
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(false, '');
+    expect(mockValidateIntegration).toHaveBeenCalledWith('recaptcha');
     expect(screen.getByLabelText('Enable reCAPTCHA on login')).not.toBeChecked();
+    expect(screen.getByLabelText('reCAPTCHA site key')).toHaveValue(import.meta.env.VITE_RECAPTCHA_SITE_KEY || '');
     expect(screen.getByText(/reCAPTCHA was reset to defaults/)).toBeInTheDocument();
   });
 
@@ -466,14 +683,15 @@ describe('SettingsSection', () => {
   });
 
   it('resets the venue map picker to its hidden default', async () => {
-    mockMapPickerSettings.mockResolvedValue({ enabled: true, available: true });
+    mockMapPickerSettings.mockResolvedValue({ enabled: true, available: true, tileProviderKeyConfigured: true });
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     fireEvent.click(screen.getByRole('button', { name: 'Reset venue map picker to default' }));
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(mockUpdateMapPickerSettings).toHaveBeenCalledWith(false);
+    expect(mockUpdateMapPickerSettings).toHaveBeenCalledWith(false, '');
     expect(screen.getByLabelText('Enable venue map picker')).not.toBeChecked();
+    expect(screen.getByLabelText('Tile provider API key')).toHaveValue('');
     expect(screen.getByText(/Venue map picker was reset to its default hidden state/)).toBeInTheDocument();
   });
 
@@ -491,8 +709,10 @@ describe('SettingsSection', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 
     expect(mockUpdateMapPickerSettings).toHaveBeenCalledWith(true, 'test-map-provider-key');
-    expect(apiKeyInput).toHaveValue('');
+    expect(apiKeyInput).toHaveValue('test-map-provider-key');
     expect(screen.getByRole('status')).toHaveTextContent('Tile provider API key saved securely.');
+    expect(screen.getByRole('status')).toHaveTextContent('no provider check');
+    expect(screen.getByRole('status')).not.toHaveTextContent('test-map-provider-key');
   });
 
   it('shows an error when the tile provider key cannot be saved', async () => {

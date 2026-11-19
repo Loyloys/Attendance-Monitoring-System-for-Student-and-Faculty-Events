@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach } from 'vitest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import MapVenuePicker from '../src/components/admin/MapVenuePicker';
@@ -9,14 +9,17 @@ import * as L from 'leaflet';
 type Coordinate = { latitude: number; longitude: number };
 
 const mockOnVenueSelected = vi.fn();
-const mockOnPolygonChanged = vi.fn();
 
 type LeafletMock = typeof L & {
   __triggerMapClick: (event: { latlng: { lat: number; lng: number } }) => void;
   __triggerMarkerDragend: () => void;
   __fireTileError: () => void;
   __resetHandlers: () => void;
-  mapStub: { setView: any };
+  mapStub: {
+    setView: {
+      mock: { calls: Array<[{ lat: number; lng: number }, number?]> };
+    };
+  };
   dragPosition: { lat: number; lng: number };
 };
 const leafletMock = L as LeafletMock;
@@ -89,7 +92,6 @@ function renderPicker(overrides?: { venue?: Coordinate; polygon?: Coordinate[] }
       venue={overrides?.venue}
       polygon={overrides?.polygon ?? []}
       onVenueSelected={mockOnVenueSelected}
-      onPolygonChanged={mockOnPolygonChanged}
     />,
   );
 }
@@ -129,7 +131,7 @@ describe('MapVenuePicker', () => {
   });
 
 
-  it('renders the picker, mode tabs, and neutral hint', () => {
+  it('renders the picker without a fence drawing control', async () => {
     renderPicker();
 
     expect(L.tileLayer).toHaveBeenCalledWith(
@@ -138,16 +140,9 @@ describe('MapVenuePicker', () => {
     );
     expect(screen.getByTestId('map-venue-picker')).toBeInTheDocument();
     expect(screen.getByText('Map venue picker')).toBeInTheDocument();
-    expect(screen.getByTestId('mode-venue')).toBeInTheDocument();
-    expect(screen.getByTestId('mode-polygon')).toBeInTheDocument();
-    expect(screen.getByTestId('map-neutral-hint')).toBeInTheDocument();
+    expect(screen.queryByText('Draw fence')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('map-neutral-hint')).toBeInTheDocument());
     expect(screen.getByTestId('venue-map')).toBeInTheDocument();
-  });
-
-  it('starts in venue mode', () => {
-    renderPicker();
-    expect(screen.getByTestId('mode-venue')).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByTestId('mode-polygon')).toHaveAttribute('aria-pressed', 'false');
   });
 
   it('selects a venue when the map is clicked', () => {
@@ -194,7 +189,7 @@ describe('MapVenuePicker', () => {
     ).toBe(true);
   });
 
-  it('draws a polygon fence from the polygon prop', () => {
+  it('displays an existing polygon fence from the polygon prop', () => {
     const polygon: Coordinate[] = [
       { latitude: 10, longitude: 123 },
       { latitude: 11, longitude: 124 },
@@ -222,11 +217,12 @@ describe('MapVenuePicker', () => {
     ).toHaveTextContent('coordinates manually');
   });
 
-  it('hides fence controls while in venue mode', () => {
-    renderPicker({ polygon: [{ latitude: 1, longitude: 2 }] });
+  it('keeps displaying an existing polygon without offering drawing controls', () => {
+    renderPicker({ polygon: [{ latitude: 1, longitude: 2 }, { latitude: 2, longitude: 3 }] });
 
     expect(screen.queryByTestId('undo-polygon-point')).not.toBeInTheDocument();
     expect(screen.queryByTestId('polygon-vertex-count')).not.toBeInTheDocument();
+    expect(L.polygon).toHaveBeenCalledTimes(1);
   });
 
   it('populates results from a successful place search', async () => {

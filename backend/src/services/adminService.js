@@ -27,6 +27,13 @@ import { serializeAdminAttendance, serializeAdminUser, serializeEventFeedback } 
 import { finalizeExpiredSessions } from './attendanceSessionService.js';
 import { serializeEvaluationForm, serializeEvaluationResponse } from './evaluationSerializer.js';
 import { recordAudit } from './auditService.js';
+import {
+  assertRevision,
+  deleteOneWithRevision,
+  revisionCondition,
+  saveWithRevision,
+  withOptionalTransaction,
+} from '../utils/optimisticConcurrency.js';
 
 const roleMap = { Student: 'student', Faculty: 'faculty', Admin: 'admin' };
 const adminRoleMap = { student: 'Student', faculty: 'Faculty', admin: 'Admin' };
@@ -183,7 +190,7 @@ export async function createAdminUser(data, actor) {
     throw new ValidationError({ detail: 'Name, username, email, contact, department, role, and password are required.' });
   }
   await assertUniqueIdentity({ accountId, username, email });
-  const user = await User.create({
+  const user = new User({
     accountId,
     accountIdNormalized: stableCaseInsensitive(accountId),
     username,
@@ -197,7 +204,7 @@ export async function createAdminUser(data, actor) {
     dateJoined: new Date(),
     dataSource: 'managed',
   });
-  const profile = await UserProfile.create({
+  const profile = new UserProfile({
     userId: user._id,
     role,
     displayName: name,
@@ -211,6 +218,14 @@ export async function createAdminUser(data, actor) {
 
 export async function updateAdminUser(accountId, data, actor) {
   const { user, profile } = await findUserByAccountId(accountId);
+  if (data.password !== undefined || data.passwordHash !== undefined) {
+    throw new ValidationError({ password: 'Passwords cannot be changed from user management.' });
+  }
+  const expectedRevision = data.revision;
+  const expectedProfileRevision = data.profileRevision;
+  // Validate both snapshots before changing either document.
+  assertRevision(user, expectedRevision);
+  assertRevision(profile, expectedProfileRevision);
   if (user.archivedAt) throw new ValidationError({ status: 'Restore this archived account before editing it.' });
   if (data.status !== undefined || data.approvalStatus !== undefined) {
     throw new ValidationError({ status: 'Account blocking and deactivation are not available. Use archive/restore to manage account availability.' });
@@ -235,21 +250,19 @@ export async function updateAdminUser(accountId, data, actor) {
   const nextName = String(data.name || profile.displayName).trim();
   const nextContact = String(data.contact ?? profile.phone).trim();
   const nextDepartment = String(data.department || profile.department).trim();
-  const password = data.passwordHash || data.password;
   if (!nextAccountId || !nextUsername || !nextName || !nextDepartment) throw new ValidationError('Account ID, username, name, and department are required.');
-  if (nextEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) throw new ValidationError({ email: 'Enter a valid email address.' });
+  if (!/^[^\s@]+@(?:gmail\.com|student\.buksu\.edu\.ph)$/i.test(nextEmail)) {
+    throw new ValidationError({ email: 'Use a @gmail.com or @student.buksu.edu.ph email address.' });
+  }
+  if (!/^[0-9]+$/.test(nextContact)) {
+    throw new ValidationError({ contact: 'Enter a phone number using numbers only.' });
+  }
   await assertUniqueIdentity({ accountId: nextAccountId, username: nextUsername, email: nextEmail, excludeId: user._id });
 
   const oldIdentifiers = [user.accountId, user.username, user.email].filter(Boolean);
   const identityChanged = [nextAccountId, nextUsername, nextEmail].some((value, index) => stableCaseInsensitive(value) !== stableCaseInsensitive(oldIdentifiers[index]));
-  if (identityChanged) {
-    await RevokedIdentifier.insertMany(oldIdentifiers.map((identifier) => ({
-      _id: `${stableCaseInsensitive(identifier)}:${user._id}`,
-      userId: user._id,
-      reason: 'Identity changed by administrator',
-      revokedAt: new Date(),
-    })), { ordered: false }).catch((error) => { if (error.code !== 11000) throw error; });
-  }
+  const originalUser = user.toObject();
+  const originalProfile = profile.toObject();
   const previousValues = {
     accountId: user.accountId,
     username: user.username,
@@ -265,13 +278,54 @@ export async function updateAdminUser(accountId, data, actor) {
   user.email = nextEmail;
   user.emailNormalized = nextEmail;
   user.isStaff = nextRole === 'admin';
-  if (password) user.passwordHash = createDjangoPassword(String(password));
-  await user.save();
   profile.role = nextRole;
   profile.displayName = nextName;
   profile.phone = nextContact;
   profile.department = nextDepartment;
-  await profile.save();
+  const persistRevokedIdentifiers = async (session) => {
+    if (!identityChanged) return;
+    await RevokedIdentifier.insertMany(oldIdentifiers.map((identifier) => ({
+      _id: `${stableCaseInsensitive(identifier)}:${user._id}`,
+      userId: user._id,
+      reason: 'Identity changed by administrator',
+      revokedAt: new Date(),
+    })), { ordered: false, ...(session ? { session } : {}) }).catch((error) => {
+      if (error.code !== 11000) throw error;
+    });
+  };
+  await withOptionalTransaction(
+    async (session) => {
+      await saveWithRevision(user, expectedRevision, { session });
+      await saveWithRevision(profile, expectedProfileRevision, { session });
+      await persistRevokedIdentifiers(session);
+    },
+    async () => {
+      await saveWithRevision(user, expectedRevision);
+      try {
+        await saveWithRevision(profile, expectedProfileRevision);
+        await persistRevokedIdentifiers();
+      } catch (error) {
+        try {
+          if (identityChanged) {
+            await RevokedIdentifier.deleteMany({
+              _id: { $in: oldIdentifiers.map((identifier) => `${stableCaseInsensitive(identifier)}:${user._id}`) },
+            });
+          }
+          const userRevision = user.revision;
+          user.set(originalUser);
+          user.revision = userRevision;
+          await user.save();
+          const profileRevision = profile.revision;
+          profile.set(originalProfile);
+          profile.revision = profileRevision;
+          if (profile.isModified()) await profile.save();
+        } catch {
+          throw new AppError(503, 'The account update could not be completed safely. Reload the account and verify its current details.');
+        }
+        throw error;
+      }
+    },
+  );
 
   // AD003: record what actually changed, so a role change is traceable.
   const changedFields = [
@@ -281,7 +335,6 @@ export async function updateAdminUser(accountId, data, actor) {
     nextName !== previousValues.name ? 'name' : '',
     nextContact !== previousValues.contact ? 'contact' : '',
     nextDepartment !== previousValues.department ? 'department' : '',
-    password ? 'credentials' : '',
     roleChanged ? 'role' : '',
   ].filter(Boolean);
   if (roleChanged) {
@@ -319,6 +372,7 @@ export async function listSignupRequests(status = 'pending') {
   const rows = await SignupRequest.find(query).sort({ createdAt: -1 }).lean();
   return rows.map((row) => ({
     id: String(row._id),
+    revision: Number.isSafeInteger(row.revision) ? row.revision : 0,
     provider: row.provider || 'google',
     emailVerified: signupEmailIsVerified(row),
     googleEmail: row.googleEmail || '',
@@ -345,6 +399,8 @@ export async function listSignupRequests(status = 'pending') {
 export async function approveSignupRequest(requestId, data, actor) {
   const signup = await SignupRequest.findById(String(requestId));
   if (!signup || signup.status !== 'pending') throw new NotFoundError('Signup request not found or already reviewed.');
+  const expectedRevision = data.revision;
+  assertRevision(signup, expectedRevision);
   if (!signupEmailIsVerified(signup)) {
     throw new ValidationError({ email: 'Verify the signup email address before approval.' });
   }
@@ -384,9 +440,8 @@ export async function approveSignupRequest(requestId, data, actor) {
   if (await User.exists({ emailNormalized: signup.googleEmailNormalized })) {
     throw new ConflictError('Account ID, username, or email is already in use.');
   }
-  const parts = String(signup.displayName || '').trim().split(/\s+/).filter(Boolean);
   const googleSignup = signup.provider !== 'email' && Boolean(signup.googleSub);
-  const user = await User.create({
+  const user = new User({
     accountId,
     accountIdNormalized: normalized,
     username: accountId,
@@ -399,8 +454,6 @@ export async function approveSignupRequest(requestId, data, actor) {
     googleHostedDomain: googleSignup ? signup.googleHostedDomain || '' : '',
     googlePictureUrl: googleSignup ? signup.googlePictureUrl || '' : '',
     googleLinkedAt: googleSignup ? new Date() : null,
-    firstName: (parts[0] || '').slice(0, 150),
-    lastName: parts.slice(1).join(' ').slice(0, 150),
     email: signup.googleEmail,
     emailNormalized: signup.googleEmailNormalized,
     isActive: true,
@@ -413,23 +466,39 @@ export async function approveSignupRequest(requestId, data, actor) {
     dateJoined: new Date(),
     dataSource: googleSignup ? 'google' : 'managed',
   });
-  const profile = await UserProfile.create({
+  const profile = new UserProfile({
     userId: user._id,
     role,
     displayName: signup.displayName || accountId,
     phone: signup.phone || '',
     department,
     cardIdentifier: null,
-  }).catch(async (error) => {
-    await User.deleteOne({ _id: user._id }).catch(() => {});
-    throw error;
   });
   signup.status = 'approved';
   signup.accountId = accountId;
   signup.accountIdNormalized = normalized;
   signup.reviewedAt = new Date();
   signup.reviewedBy = actor?._id || null;
-  await signup.save();
+  await withOptionalTransaction(
+    async (session) => {
+      await user.save({ session });
+      await profile.save({ session });
+      await saveWithRevision(signup, expectedRevision, { session });
+    },
+    async () => {
+      try {
+        await user.save();
+        await profile.save();
+        await saveWithRevision(signup, expectedRevision);
+      } catch (error) {
+        await Promise.all([
+          UserProfile.deleteOne({ _id: profile._id }),
+          User.deleteOne({ _id: user._id }),
+        ]);
+        throw error;
+      }
+    },
+  );
   // 'account_created' is the closest existing audit action for an approval that
   // creates the account; the detail names the approval explicitly.
   await recordAudit({ actor, action: 'account_approved', targetUser: { userId: user._id, accountId, displayName: signup.displayName || accountId }, detail: `Signup request approved as ${role}` });
@@ -455,13 +524,14 @@ export async function approveSignupRequest(requestId, data, actor) {
 }
 
 /** AD003.3: reject a pending signup request. No User is ever created. */
-export async function rejectSignupRequest(requestId, actor) {
+export async function rejectSignupRequest(requestId, revision, actor) {
   const signup = await SignupRequest.findById(String(requestId));
   if (!signup || signup.status !== 'pending') throw new NotFoundError('Signup request not found or already reviewed.');
+  assertRevision(signup, revision);
   signup.status = 'rejected';
   signup.reviewedAt = new Date();
   signup.reviewedBy = actor?._id || null;
-  await signup.save();
+  await saveWithRevision(signup, revision);
   // Reuses an existing audit action; the detail records that this was a signup refusal.
   await recordAudit({ actor, action: 'account_rejected', detail: 'Signup request rejected' });
   return { id: String(signup._id), status: signup.status };
@@ -481,8 +551,9 @@ export async function resendUserPasswordSetup(accountId, actor) {
   return result;
 }
 
-export async function archiveAdminUser(accountId, actor) {
+export async function archiveAdminUser(accountId, expectedRevision, actor) {
   const { user, profile } = await findUserByAccountId(accountId);
+  assertRevision(user, expectedRevision);
   if (profile.role === 'admin' && user.isActive && await activeAdminCount(user._id) === 0) {
     throw new ValidationError(
       { role: 'At least one active Admin account is required.' },
@@ -494,13 +565,14 @@ export async function archiveAdminUser(accountId, actor) {
   user.isActive = false;
   user.archivedAt = new Date();
   user.archivedBy = actor?._id || null;
-  await user.save();
+  await saveWithRevision(user, expectedRevision);
   await recordAudit({ actor, action: 'account_archived', targetUser: { userId: user._id, accountId: user.accountId }, detail: 'Archived without deleting account history' });
   return serializeAdminUser({ ...user.toObject(), profile: profile.toObject() });
 }
 
-export async function restoreArchivedAdminUser(accountId, actor) {
+export async function restoreArchivedAdminUser(accountId, expectedRevision, actor) {
   const { user, profile } = await findUserByAccountId(accountId);
+  assertRevision(user, expectedRevision);
   if (!user.archivedAt) throw new ValidationError({ status: 'This account is not archived.' });
   if (profile.role === 'admin' && user.archivedWasActive && await activeAdminCount(user._id) === 0) {
     throw new ValidationError({ role: 'At least one active Admin account is required.' });
@@ -508,13 +580,14 @@ export async function restoreArchivedAdminUser(accountId, actor) {
   user.isActive = user.archivedWasActive;
   user.archivedAt = null;
   user.archivedBy = null;
-  await user.save();
+  await saveWithRevision(user, expectedRevision);
   await recordAudit({ actor, action: 'account_restored', targetUser: { userId: user._id, accountId: user.accountId }, detail: 'Restored from archive' });
   return serializeAdminUser({ ...user.toObject(), profile: profile.toObject() });
 }
 
-export async function deleteAdminUser(accountId, actor) {
+export async function deleteAdminUser(accountId, expectedRevision, actor) {
   const { user, profile } = await findUserByAccountId(accountId);
+  assertRevision(user, expectedRevision);
   if (profile.role === 'admin' && user.isActive && await activeAdminCount(user._id) === 0) {
     throw new ValidationError(
       { role: 'At least one active Admin account is required.' },
@@ -554,7 +627,8 @@ export async function deleteAdminUser(accountId, actor) {
     conflict.relatedRecords = Object.fromEntries(history.map(([label, count]) => [label, count]));
     throw conflict;
   }
-  await Promise.all([UserProfile.deleteOne({ userId: user._id }), User.deleteOne({ _id: user._id })]);
+  await deleteOneWithRevision(User, user._id, expectedRevision);
+  await UserProfile.deleteOne({ userId: user._id });
   await RevokedIdentifier.create({
     _id: `${stableCaseInsensitive(accountId)}:${user._id}:deleted`,
     userId: null,
@@ -657,6 +731,8 @@ export async function addAttendance(data, actor = null) {
 export async function correctAttendance(recordId, data, actor = null) {
   const record = await EventAttendance.findById(Number(recordId));
   if (!record) throw new NotFoundError('Attendance record not found.');
+  const expectedRevision = data.revision;
+  assertRevision(record, expectedRevision);
   const status = String(data.status || '').toLowerCase();
   if (!['present', 'late', 'absent'].includes(status)) throw new ValidationError({ status: 'Choose Present, Late, or Absent.' });
   record.status = status;
@@ -679,7 +755,7 @@ export async function correctAttendance(recordId, data, actor = null) {
   }
   record.manualOverride = true;
   record.manualOverrideAt = new Date();
-  await record.save();
+  await saveWithRevision(record, expectedRevision);
   const [{ user, profile }, event] = await Promise.all([
     findUserById(record.attendeeId),
     Event.findById(record.eventId),
@@ -688,9 +764,26 @@ export async function correctAttendance(recordId, data, actor = null) {
   return serializeAdminAttendance(record, { ...user.toObject(), profile: profile.toObject() }, event.toObject());
 }
 
-export async function deleteAttendance(recordId) {
-  const result = await EventAttendance.deleteOne({ _id: Number(recordId) });
-  if (!result.deletedCount) throw new NotFoundError('Attendance record not found.');
+export async function deleteAttendance(recordId, revision, actor = null) {
+  const record = await EventAttendance.findById(Number(recordId));
+  if (!record) throw new NotFoundError('Attendance record not found.');
+  assertRevision(record, revision);
+  const [{ user }, event] = await Promise.all([
+    findUserById(record.attendeeId),
+    Event.findById(record.eventId),
+  ]);
+  const deleted = await EventAttendance.deleteOne({
+    _id: record._id,
+    ...revisionCondition(revision),
+  });
+  if (!deleted.deletedCount) throw new ConflictError('This attendance record was changed by another user. Reload and review the latest data before removing it.');
+  await recordAudit({
+    actor,
+    action: 'attendance_record_deleted',
+    targetUser: user,
+    event,
+    detail: 'Removed an attendance record.',
+  });
 }
 
 export async function listForms() {
@@ -748,16 +841,24 @@ function normalizeQuestions(data) {
   });
 }
 
-export async function saveForm(data) {
+export async function saveForm(data, actor = null) {
   const title = String(data.title || '').trim();
   const eventId = normalizeUuid(data.eventId);
-  if (!title || !eventId || !await Event.exists({ _id: eventId })) throw new ValidationError('A title and valid associated event are required.');
+  const event = eventId ? await Event.findById(eventId).lean() : null;
+  if (!title || !event) throw new ValidationError('A title and valid associated event are required.');
   const questions = normalizeQuestions(data);
   if (data.id) {
     const form = await EvaluationForm.findById(String(data.id));
     if (!form) throw new NotFoundError('Evaluation form not found.');
+    assertRevision(form, data.revision);
     Object.assign(form, { title, eventId, questions, active: Boolean(data.active), updatedAt: new Date() });
-    await form.save();
+    await saveWithRevision(form, data.revision);
+    await recordAudit({
+      actor,
+      action: 'evaluation_form_updated',
+      event,
+      detail: `Updated evaluation form "${title}".`,
+    });
     return serializeEvaluationForm(form);
   }
   const form = await EvaluationForm.create({
@@ -769,13 +870,28 @@ export async function saveForm(data) {
     createdAt: new Date(),
     updatedAt: new Date(),
   });
+  await recordAudit({
+    actor,
+    action: 'evaluation_form_created',
+    event,
+    detail: `Created evaluation form "${title}".`,
+  });
   return serializeEvaluationForm(form);
 }
 
-export async function deleteForm(formId) {
-  const form = await EvaluationForm.findByIdAndDelete(String(formId));
+export async function deleteForm(formId, revision, actor = null) {
+  const form = await EvaluationForm.findById(String(formId));
   if (!form) throw new NotFoundError('Evaluation form not found.');
+  assertRevision(form, revision);
+  await deleteOneWithRevision(EvaluationForm, form._id, revision);
   await EvaluationResponse.deleteMany({ formId: String(formId) });
+  const event = await Event.findById(form.eventId).lean();
+  await recordAudit({
+    actor,
+    action: 'evaluation_form_deleted',
+    event,
+    detail: `Deleted evaluation form "${form.title}".`,
+  });
 }
 
 export async function adminState() {

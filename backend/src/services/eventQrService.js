@@ -13,6 +13,7 @@
  *    expire before the event it belongs to.
  */
 import { AttendanceCode, Event } from '../models/index.js';
+import { recordAudit } from './auditService.js';
 import { AppError, PermissionError, ValidationError } from '../utils/errors.js';
 import { QR_PREFIX } from '../utils/domain.js';
 import { decryptSecret, encryptSecret, isSecretStorageConfigured } from '../utils/secretBox.js';
@@ -175,6 +176,7 @@ export async function rotateEventQr(event, actor, now = new Date()) {
   await AttendanceCode.updateMany({ eventId: event._id, active: true }, { $set: { active: false } });
   const token = randomToken();
   const record = await insertCode(event, actor, token, now);
+  await recordAudit({ actor, action: 'event_qr_rotated', event, detail: 'Rotated the event check-in QR code.' });
   return { ...describe(event, record.toObject(), token, now), created: true, rotated: true };
 }
 

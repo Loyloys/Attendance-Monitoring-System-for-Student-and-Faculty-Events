@@ -19,8 +19,21 @@ const EnvironmentBanner: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    loadEnvironment().then(value => { if (active) setInfo(value); });
-    return () => { active = false; };
+    let retryTimer: number | undefined;
+    const refreshEnvironment = () => {
+      loadEnvironment().then(value => {
+        if (!active) return;
+        setInfo(value);
+        if (value.environment === 'unknown') {
+          retryTimer = window.setTimeout(refreshEnvironment, 2_000);
+        }
+      });
+    };
+    refreshEnvironment();
+    return () => {
+      active = false;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
   }, []);
 
   if (!info?.deploymentLabel) return null;

@@ -15,6 +15,6 @@ const evaluationFormSchema = new mongoose.Schema({
   createdAt: { type: Date, required: true, default: Date.now },
   updatedAt: { type: Date, required: true, default: Date.now },
   dataSource: { type: String, enum: ['managed', 'legacy-browser'], default: 'managed', index: true },
-}, { versionKey: false });
+}, { versionKey: 'revision', optimisticConcurrency: true });
 
 export default mongoose.models.EvaluationForm || mongoose.model('EvaluationForm', evaluationFormSchema);

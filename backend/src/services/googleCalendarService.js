@@ -1,55 +1,40 @@
-import crypto from 'node:crypto';
-import { OAuth2Client } from 'google-auth-library';
 import { env } from '../config/env.js';
 import { Event, User } from '../models/index.js';
 import { AppError } from '../utils/errors.js';
-import { decryptSecret, encryptSecret, isSecretStorageConfigured } from '../utils/secretBox.js';
-import { googleCalendarSettingStatus, googleClientIdStatus } from './systemSettingsService.js';
+import { decryptSecret, encryptSecret } from '../utils/secretBox.js';
+import { googleCalendarSettingStatus } from './systemSettingsService.js';
 import { recordIntegrationValidation } from './integrationValidationService.js';
+import {
+  beginGoogleAuthorization,
+  completeGoogleAuthorization,
+  createGoogleOAuthClient,
+  googleOAuthConfiguration,
+} from './googleOAuthService.js';
 
-const CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
 const CALENDAR_API_BASE = 'https://www.googleapis.com/calendar/v3/calendars';
 const TIME_ZONE = 'Asia/Manila';
-const CALENDAR_CALLBACK_PATH = '/api/auth/google/calendar/callback/';
-
-function configurationError() {
-  return new AppError(503, 'Google Calendar is not configured on this server yet.');
-}
-
-function validCalendarRedirectUri() {
-  try {
-    const redirect = new URL(env.googleCalendarRedirectUri);
-    return ['http:', 'https:'].includes(redirect.protocol)
-      && (!env.isProduction || redirect.protocol === 'https:')
-      && redirect.pathname === CALENDAR_CALLBACK_PATH
-      && !redirect.username
-      && !redirect.password
-      && !redirect.search
-      && !redirect.hash;
-  } catch {
-    return false;
-  }
-}
 
 async function assertConfigured() {
-  const clientIdStatus = await googleClientIdStatus();
-  const clientId = clientIdStatus.available ? clientIdStatus.clientId : env.googleClientId;
-  if (
-    !clientId
-    || !/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)
-    || !env.googleClientSecret
-    || !isSecretStorageConfigured()
-    || !validCalendarRedirectUri()
-  ) {
-    throw configurationError();
+  const { missing } = await calendarOAuthConfiguration();
+  if (missing.length) {
+    throw new AppError(503, 'Google Calendar is not configured on this server yet.');
   }
-  return clientId;
 }
 
-async function client() {
-  const clientId = await assertConfigured();
-  return new OAuth2Client(clientId, env.googleClientSecret, env.googleCalendarRedirectUri);
+async function calendarOAuthConfiguration() {
+  const configuration = await googleOAuthConfiguration('calendar');
+  return configuration;
 }
+
+let dependencies = {
+  Event,
+  User,
+  createOAuthClient: async () => {
+    await assertConfigured();
+    return createGoogleOAuthClient('calendar');
+  },
+  getCalendarId: () => env.googleCalendarId,
+};
 
 function publicRedirectTarget(status) {
   const base = env.publicAppUrl || 'http://localhost:5173';
@@ -59,66 +44,101 @@ function publicRedirectTarget(status) {
 }
 
 export async function calendarConnectionStatus(user) {
-  const [setting, clientIdStatus] = await Promise.all([googleCalendarSettingStatus(), googleClientIdStatus()]);
-  const clientId = clientIdStatus.available ? clientIdStatus.clientId : env.googleClientId;
-  const missing = [];
-  if (!clientId) missing.push('GOOGLE_CLIENT_ID');
-  else if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) missing.push('GOOGLE_CLIENT_ID is invalid');
-  if (!env.googleClientSecret) missing.push('GOOGLE_CLIENT_SECRET');
-  if (!env.googleCalendarRedirectUri) missing.push('GOOGLE_CALENDAR_REDIRECT_URI');
-  else if (!validCalendarRedirectUri()) missing.push('GOOGLE_CALENDAR_REDIRECT_URI must be the exact application callback URL (HTTPS in production)');
-  if (!isSecretStorageConfigured()) missing.push('EVENT_QR_ENCRYPTION_KEY');
-  if (missing.length) return { configured: false, connected: false, enabled: setting.enabled, settingAvailable: setting.available, missing };
+  const [setting, configuration] = await Promise.all([
+    googleCalendarSettingStatus(),
+    calendarOAuthConfiguration(),
+  ]);
+  const { missing, clientId } = configuration;
   return {
-    configured: true,
+    configured: missing.length === 0,
+    calendarIdConfigured: Boolean(env.googleCalendarId),
     connected: Boolean(user?.googleCalendarRefreshTokenEncrypted),
+    reconnectRequired: Boolean(
+      user?.googleCalendarReconnectRequired
+      || (
+        user?.googleCalendarRefreshTokenEncrypted
+        && user.googleCalendarOAuthClientId !== clientId
+      ),
+    ),
     enabled: setting.enabled,
     settingAvailable: setting.available,
-    missing: [],
+    missing,
   };
 }
 
 export async function calendarAuthorizationUrl(request) {
-  const oauth = await client();
-  const state = crypto.randomBytes(32).toString('base64url');
+  await assertConfigured();
+  const authorizationUrl = await beginGoogleAuthorization(request, 'calendar');
+  const state = new URL(authorizationUrl).searchParams.get('state');
   request.session.googleCalendarState = state;
-  return oauth.generateAuthUrl({
-    access_type: 'offline',
-    prompt: 'consent',
-    scope: [CALENDAR_SCOPE],
-    state,
-  });
+  return authorizationUrl;
 }
 
 export async function completeCalendarAuthorization(request, code, state) {
-  const oauth = await client();
-  if (!state || state !== request.session.googleCalendarState) {
-    throw new AppError(400, 'The Google Calendar authorization session is invalid or expired.');
-  }
-  delete request.session.googleCalendarState;
-  if (!code) throw new AppError(400, 'Google Calendar authorization was not completed.');
-  const user = await User.findById(request.session.userId).select('+googleCalendarRefreshTokenEncrypted');
+  const { tokens, clientId } = await completeGoogleAuthorization(request, code, state, 'calendar');
+  const user = await dependencies.User.findById(request.session.userId)
+    .select('+googleCalendarRefreshTokenEncrypted +googleCalendarOAuthClientId');
   if (!user || !user.isActive || user.archivedAt) throw new AppError(401, 'Your Admin session has expired. Sign in again.');
-  const { tokens } = await oauth.getToken(code);
   if (!tokens.refresh_token) throw new AppError(400, 'Google did not provide a Calendar refresh credential. Please authorize Calendar again.');
   user.googleCalendarRefreshTokenEncrypted = encryptSecret(tokens.refresh_token);
+  user.googleCalendarOAuthClientId = clientId;
   user.googleCalendarConnectedAt = new Date();
+  user.googleCalendarReconnectRequired = false;
+  await user.save();
+}
+
+function calendarReconnectError() {
+  return new AppError(
+    409,
+    'Google Calendar authorization is missing or expired. Reconnect Google Calendar in Admin Settings.',
+    undefined,
+    'google_calendar_reconnect_required',
+  );
+}
+
+function invalidGrant(error) {
+  return /invalid_grant|invalid_client|unauthorized_client|invalid credentials|invalid_token/i.test(
+    `${error?.message || ''} ${error?.response?.data?.error || ''}`,
+  );
+}
+
+async function markCalendarReconnectRequired(user) {
+  user.googleCalendarReconnectRequired = true;
   await user.save();
 }
 
 async function accessTokenFor(user) {
   const stored = user.googleCalendarRefreshTokenEncrypted;
   if (!stored) return null;
-  const oauth = await client();
-  oauth.setCredentials({ refresh_token: decryptSecret(stored) });
-  const token = await oauth.getAccessToken();
-  return token?.token || null;
+  const { clientId } = await calendarOAuthConfiguration();
+  if (user.googleCalendarOAuthClientId !== clientId) {
+    await markCalendarReconnectRequired(user);
+    throw calendarReconnectError();
+  }
+  try {
+    const oauth = await dependencies.createOAuthClient();
+    oauth.setCredentials({ refresh_token: decryptSecret(stored) });
+    const token = await oauth.getAccessToken();
+    if (!token?.token) {
+      await markCalendarReconnectRequired(user);
+      throw calendarReconnectError();
+    }
+    return token.token;
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'google_calendar_reconnect_required') throw error;
+    if (invalidGrant(error)) {
+      await markCalendarReconnectRequired(user);
+      throw calendarReconnectError();
+    }
+    throw error;
+  }
 }
 
 function payloadFor(event) {
   return {
     summary: event.name,
     description: event.description || '',
+    location: event.venue || '',
     start: { dateTime: new Date(event.startsAt).toISOString(), timeZone: TIME_ZONE },
     end: { dateTime: new Date(event.endsAt).toISOString(), timeZone: TIME_ZONE },
   };
@@ -131,12 +151,25 @@ async function calendarRequest(method, url, token, body) {
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(8_000),
   });
-  if (!response.ok) throw new Error(`Google Calendar returned HTTP ${response.status}.`);
+  if (!response.ok) {
+    const error = new Error(`Google Calendar returned HTTP ${response.status}.`);
+    error.status = response.status;
+    let payload = {};
+    try {
+      payload = await response.json();
+    } catch {
+      payload = {};
+    }
+    const reasons = payload?.error?.errors?.map((item) => item.reason) || [];
+    error.reconnectRequired = response.status === 401
+      || reasons.some((reason) => ['authError', 'invalidCredentials', 'insufficientPermissions'].includes(reason));
+    throw error;
+  }
   return response.json();
 }
 
-async function assertCalendarAccess(token) {
-  const url = new URL(`${CALENDAR_API_BASE}/${encodeURIComponent(env.googleCalendarId)}/events`);
+async function assertCalendarAccess(token, calendarId) {
+  const url = new URL(`${CALENDAR_API_BASE}/${encodeURIComponent(calendarId)}/events`);
   url.searchParams.set('maxResults', '1');
   url.searchParams.set('timeMin', new Date().toISOString());
   const response = await fetch(url, {
@@ -153,7 +186,15 @@ export async function syncEventToCalendar(event, organizer, request) {
     const setting = await googleCalendarSettingStatus();
     if (!setting.available) return { ok: false, reason: 'Google Calendar setting is unavailable. Event was saved without synchronization.' };
     if (!setting.enabled) return { ok: false, reason: 'Google Calendar synchronization is disabled by an Admin.' };
-    const user = await User.findById(organizer._id).select('+googleCalendarRefreshTokenEncrypted');
+    const calendarId = dependencies.getCalendarId();
+    if (!calendarId) {
+      return {
+        ok: false,
+        reason: 'Set GOOGLE_CALENDAR_ID to the institution’s shared Calendar ID. The event was saved in the app but not synchronized.',
+      };
+    }
+    const user = await dependencies.User.findById(organizer._id)
+      .select('+googleCalendarRefreshTokenEncrypted +googleCalendarOAuthClientId');
     const token = user && await accessTokenFor(user);
     if (!token) {
       let authorizationUrl;
@@ -168,20 +209,33 @@ export async function syncEventToCalendar(event, organizer, request) {
         authorizationUrl,
       };
     }
-    await assertCalendarAccess(token);
+    await assertCalendarAccess(token, calendarId);
     const body = payloadFor(event);
-    const calendarApi = `${CALENDAR_API_BASE}/${encodeURIComponent(env.googleCalendarId)}/events`;
-    const calendarEvent = event.googleCalendarEventId
-      ? await calendarRequest('PATCH', `${calendarApi}/${encodeURIComponent(event.googleCalendarEventId)}`, token, body)
-      : await calendarRequest('POST', calendarApi, token, body);
+    const calendarApi = `${CALENDAR_API_BASE}/${encodeURIComponent(calendarId)}/events`;
+    let calendarEvent;
+    try {
+      calendarEvent = event.googleCalendarEventId
+        ? await calendarRequest('PATCH', `${calendarApi}/${encodeURIComponent(event.googleCalendarEventId)}`, token, body)
+        : await calendarRequest('POST', calendarApi, token, body);
+    } catch (error) {
+      if (error?.reconnectRequired || error?.status === 401 || invalidGrant(error)) {
+        await markCalendarReconnectRequired(user);
+        throw calendarReconnectError();
+      }
+      throw error;
+    }
     if (!calendarEvent.id) throw new Error('Google Calendar did not return an event ID.');
-    await Event.updateOne(
+    await dependencies.Event.updateOne(
       { _id: event._id },
-      { $set: { googleCalendarEventId: calendarEvent.id, googleCalendarHtmlLink: calendarEvent.htmlLink || null } },
+      {
+        $set: { googleCalendarEventId: calendarEvent.id, googleCalendarHtmlLink: calendarEvent.htmlLink || null },
+        $inc: { revision: 1 },
+      },
     );
     event.googleCalendarEventId = calendarEvent.id;
     event.googleCalendarHtmlLink = calendarEvent.htmlLink || null;
-    recordIntegrationValidation('google_calendar', {
+    event.revision = (event.revision || 0) + 1;
+    await recordIntegrationValidation('google_calendar', {
       status: 'VALID',
       configured: true,
       message: 'Google Calendar authorization and event synchronization were verified.',
@@ -190,6 +244,9 @@ export async function syncEventToCalendar(event, organizer, request) {
     });
     return { ok: true };
   } catch (error) {
+    if (error instanceof AppError && error.code === 'google_calendar_reconnect_required') {
+      return { ok: false, reason: error.message, reconnectRequired: true };
+    }
     if (error instanceof AppError && error.status === 503) {
       return { ok: false, reason: error.message };
     }
@@ -203,4 +260,21 @@ export function calendarConnectionErrorUrl(status) {
 
 export function __calendarPayloadForTest(event) {
   return payloadFor(event);
+}
+
+export async function __calendarAccessTokenForTest(user) {
+  return accessTokenFor(user);
+}
+
+export function __setGoogleCalendarDependenciesForTest(overrides = {}) {
+  dependencies = { ...dependencies, ...overrides };
+}
+
+export function __resetGoogleCalendarDependenciesForTest() {
+  dependencies = {
+    Event,
+    User,
+    createOAuthClient: () => createGoogleOAuthClient('calendar'),
+    getCalendarId: () => env.googleCalendarId,
+  };
 }

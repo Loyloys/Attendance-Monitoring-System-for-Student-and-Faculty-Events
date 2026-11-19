@@ -11,11 +11,12 @@ import AttendanceTracker from '../components/event/AttendanceTracker';
 import EventFeedback from '../components/event/EventFeedback';
 import ProfilePanel from '../components/event/ProfilePanel';
 import Announcements from '../components/event/Announcements';
+import PushNotificationControl from '../components/event/PushNotificationControl';
 import { useAuth } from '../context/AuthContext';
 import { eventApi } from '../data/eventApi';
 import type { AttendanceSession, EventRecord, MonitoredEventAttendance, MonitoredSession, PersonalAttendanceData } from '../types/eventAttendance';
 
-type View = 'dashboard' | 'events' | 'attended' | 'attendance' | 'history' | 'monitor' | 'feedback' | 'profile' | 'announcements';
+type View = 'dashboard' | 'events' | 'attended' | 'history' | 'monitor' | 'feedback' | 'profile' | 'announcements';
 const emptyAttendance: PersonalAttendanceData = { summary: { present: 0, late: 0, absent: 0, attendancePercentage: 0 }, records: [] };
 
 export default function Portal() {
@@ -23,7 +24,7 @@ export default function Portal() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const requestedView = searchParams.get('view');
-  const initialView: View = ['dashboard', 'events', 'attended', 'attendance', 'history', 'monitor', 'feedback', 'profile', 'announcements'].includes(requestedView || '') ? requestedView as View : 'dashboard';
+  const initialView: View = ['dashboard', 'events', 'attended', 'history', 'monitor', 'feedback', 'profile', 'announcements'].includes(requestedView || '') ? requestedView as View : 'dashboard';
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [archivedEvents, setArchivedEvents] = useState<EventRecord[]>([]);
   const [attendance, setAttendance] = useState<PersonalAttendanceData>(emptyAttendance);
@@ -93,6 +94,9 @@ export default function Portal() {
   }, [isFaculty, monitoredId, restoreSession, user]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (requestedView === 'attendance') navigate('/portal?view=dashboard', { replace: true });
+  }, [navigate, requestedView]);
 
   const loadMonitor = useCallback(async () => {
     if (!isFaculty || !monitoredId) return;
@@ -139,35 +143,36 @@ export default function Portal() {
     // form with the loading panel and swallow the confirmation message.
     await refresh({ silent: true });
   };
-  const handleProfile = async (values: { name: string; email: string; phone: string }) => { const updated = await eventApi.updateProfile(values); updateUser(updated); };
+  const handleProfile = async (values: { name: string; email: string; phone: string }) => {
+    if (!user) throw new Error('Sign in again before updating your profile.');
+    const updated = await eventApi.updateProfile({
+      ...values,
+      revision: user.revision,
+      profileRevision: user.profileRevision,
+    });
+    updateUser(updated);
+  };
 
   const content = (() => {
     if (!user) return null;
     if (view === 'announcements') return <Announcements />;
     if (loading) return <div className="app-card p-12 text-center text-sm text-[#64748B]">Loading your event workspace…</div>;
     if (error) return <div className="app-card p-8"><h1 className="app-page-title">Unable to load events</h1><p className="mt-2 text-sm text-rose-600">{error}</p><button type="button" onClick={() => void refresh()} className="app-button-primary mt-5">Try again</button></div>;
-    if (view === 'dashboard') return <EventDashboard user={user} events={events} attendance={attendance} onNavigate={next => go(next as View)} onScan={openScanner} onCertificate={id => void handleDownload('certificate', id)} />;
+    if (view === 'dashboard') return <div className="space-y-5">
+      {activeSession && activeSession.state !== 'completed' && <AttendanceTracker session={activeSession} onCheckout={setActiveSession} />}
+      <EventDashboard user={user} events={events} attendance={attendance} onNavigate={next => go(next as View)} onScan={openScanner} onCertificate={id => void handleDownload('certificate', id)} />
+    </div>;
     if (view === 'events') return <EventList events={events} onRegister={handleRegister} onScan={openScanner} />;
     if (view === 'attended') return <EventList events={[]} archivedEvents={archivedEvents} archivedOnly onRegister={handleRegister} onScan={openScanner} />;
-    if (view === 'attendance') {
-      // GST007: the restored session lives OUTSIDE the scanner modal, so closing
-      // it or refreshing the page does not lose earned time.
-      if (activeSession && activeSession.state !== 'completed') {
-        return <div className="space-y-5">
-          <AttendanceTracker session={activeSession} onCheckout={setActiveSession} />
-          <button type="button" onClick={() => openScanner()} className="app-button-secondary">Scan another event</button>
-        </div>;
-      }
-      return <section className="app-card p-8"><p className="app-label">Secure check-in</p><h1 className="app-page-title">Scan event attendance</h1><p className="app-page-subtitle">Choose the event method and scan the official event code or your own card value. Confirmation appears only after the server records your attendance.</p><button type="button" onClick={() => openScanner()} className="app-button-primary mt-6">Open event scanner</button></section>;
-    }
     if (view === 'history') return <AttendanceHistory data={attendance} onDownload={() => handleDownload('mine')} />;
     if (view === 'monitor' && isFaculty) return <FacultyMonitor events={managedEvents} selectedId={monitoredId} data={monitored} sessions={monitoredSessions} onSelect={setMonitoredId} onRefresh={() => void loadMonitor()} onDownload={() => handleDownload('event', monitoredId)} loading={monitorLoading} />;
-    if (view === 'feedback') return <EventFeedback events={events} onSubmit={handleFeedback} />;
+    if (view === 'feedback') return <EventFeedback events={[...events, ...archivedEvents]} onSubmit={handleFeedback} />;
     return <ProfilePanel user={user} onSave={handleProfile} />;
   })();
 
   if (!user) return null;
   return <AppShell role={user.role}>
+    <PushNotificationControl showControl={view === 'announcements'} />
     {content}
     {showScanner && <AttendanceScanner events={events} initialEventId={scannerEventId || undefined} onClose={closeScanner} onRecorded={handleRecorded} onSessionStarted={setActiveSession} />}
   </AppShell>;

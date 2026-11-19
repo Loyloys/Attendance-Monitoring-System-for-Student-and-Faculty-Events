@@ -319,7 +319,10 @@ test('AD003.3: admin approval creates the User with the assigned accountId, depa
   assert.ok(user, 'approval must create the User');
   assert.equal(user.authProviders.join(','), 'google');
   assert.equal(user.googleSub, 'google-sub-approve-1');
+  assert.equal(user.firstName, '');
+  assert.equal(user.lastName, '');
   const profile = await models.UserProfile.findOne({ userId: user._id }).lean();
+  assert.equal(profile.displayName, 'Approve Me');
   assert.equal(profile.role, 'student');
   assert.equal(profile.department, 'IT');
   const reviewed = await models.SignupRequest.findById(request._id).lean();

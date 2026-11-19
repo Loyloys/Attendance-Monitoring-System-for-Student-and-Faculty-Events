@@ -7,6 +7,11 @@ export function notFound(request, response) {
 export function errorHandler(error, request, response, next) {
   if (response.headersSent) return next(error);
 
+  const retryAfterSeconds = Number(error.retryAfterSeconds);
+  if (Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0) {
+    response.set('Retry-After', String(retryAfterSeconds));
+  }
+
   let status = error.status || error.statusCode || 500;
   let payload = { detail: status >= 500 ? 'An unexpected server error occurred.' : error.message };
 
@@ -36,6 +41,13 @@ export function errorHandler(error, request, response, next) {
   // `code`, which must never reach the client.
   if (typeof error.code === 'string') payload.code = error.code;
 
-  if (status >= 500 && process.env.NODE_ENV !== 'test') console.error(error);
+  if (status >= 500 && status !== 503 && process.env.NODE_ENV !== 'test') {
+    console.error(JSON.stringify({
+      event: 'api_server_error',
+      status,
+      group: request.trafficGroup || 'api',
+      errorType: typeof error.name === 'string' ? error.name : 'Error',
+    }));
+  }
   return response.status(status).json(payload);
 }

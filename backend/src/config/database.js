@@ -2,7 +2,29 @@ import mongoose from 'mongoose';
 import { env } from './env.js';
 import '../models/index.js';
 
+let connectionEventsInstalled = false;
+
+function safeErrorSummary(error) {
+  const code = error?.code || error?.cause?.code;
+  return code ? `${error?.name || 'MongoDB error'}, ${code}` : error?.name || 'MongoDB error';
+}
+
+function installConnectionEventLogging() {
+  if (connectionEventsInstalled) return;
+  mongoose.connection.on('disconnected', () => {
+    console.warn('Primary MongoDB connection disconnected; the driver will attempt to reconnect.');
+  });
+  mongoose.connection.on('reconnected', () => {
+    console.info('Primary MongoDB connection restored.');
+  });
+  mongoose.connection.on('error', (error) => {
+    console.error(`Primary MongoDB connection error (${safeErrorSummary(error)}).`);
+  });
+  connectionEventsInstalled = true;
+}
+
 export async function connectDatabase(uri = env.mongoUri) {
+  installConnectionEventLogging();
   mongoose.set('strictQuery', true);
   // Automatic index building is DISABLED, and this is load-bearing rather than a
   // tidy-up. Mongoose's global `autoIndex` (true by default) creates the indexes

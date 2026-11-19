@@ -104,6 +104,19 @@ test('the percentage flag does NOT turn on registration, and registration does n
   assert.equal(stored.registrationRequired, false);
   assert.equal(stored.requiredForAttendance, true);
 });
+
+test('duration tracking cannot be configured without a valid venue boundary', async () => {
+  await createUser({ username: 'ADM001', role: 'admin' });
+  const { agent: admin } = await login('ADM001');
+
+  const response = await send(admin, 'post', '/api/admin/events/', adminPayload({
+    requiredAttendanceMinutes: 5,
+  }));
+
+  assert.equal(response.status, 400, JSON.stringify(response.body));
+  assert.match(JSON.stringify(response.body), /venue boundary/i);
+});
+
 test('an event created without either flag demands no registration when scanned', async () => {
   const faculty = await createUser({ username: 'FAC001', role: 'faculty' });
   await createUser({ username: 'ADM001', role: 'admin' });
@@ -196,6 +209,19 @@ test('create -> save -> reopen keeps the registration policy an administrator se
   const cleared = await send(admin, 'patch', `/api/admin/events/${created.body.id}/`, { registrationRequired: false });
   assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
   assert.equal(cleared.body.registrationRequired, false, 'an administrator can turn registration off');
+});
+
+test('rejects creating an event with a registration deadline in the past', async () => {
+  await createUser({ username: 'ADM001', role: 'admin' });
+  const { agent: admin } = await login('ADM001');
+  const response = await send(admin, 'post', '/api/admin/events/', adminPayload({
+    name: 'Past registration deadline',
+    registrationRequired: true,
+    registrationDeadline: new Date(Date.now() - 60_000).toISOString(),
+  }));
+
+  assert.equal(response.status, 400, JSON.stringify(response.body));
+  assert.match(response.body.registrationDeadline, /future/i);
 });
 
 

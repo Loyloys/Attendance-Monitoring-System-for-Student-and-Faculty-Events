@@ -59,7 +59,7 @@ const Login: React.FC = () => {
         if (!config.configurationAvailable) {
           setGoogleState('unavailable');
           if (!config.clientIdPresent) {
-            setGoogleNotice('Google sign-in is not configured on the backend. The operator must configure GOOGLE_CLIENT_ID before it can be enabled.');
+            setGoogleNotice('Google sign-in is not configured on the backend. The operator must configure CUSTOM_GOOGLE_CLIENT_ID before it can be enabled.');
           } else if (config.policy === 'off') {
             setGoogleNotice('Google sign-in is disabled by the backend access policy. The operator must configure GOOGLE_ACCESS_POLICY before it can be enabled.');
           } else {
@@ -142,9 +142,11 @@ const Login: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    eventApi.recaptchaSettings()
+    let retryTimer: number | undefined;
+    const loadRecaptchaSettings = () => eventApi.recaptchaSettings()
       .then(status => {
         if (!active) return;
+        setRecaptchaError('');
         if (!status.available) {
           setRecaptchaError('Could not confirm the reCAPTCHA setting. Please try again before signing in.');
           setRecaptchaState('error');
@@ -163,8 +165,13 @@ const Login: React.FC = () => {
         if (!active) return;
         setRecaptchaError('Could not confirm the reCAPTCHA setting. Please try again before signing in.');
         setRecaptchaState('error');
-      })
-    return () => { active = false; };
+        retryTimer = window.setTimeout(loadRecaptchaSettings, 2_000);
+      });
+    loadRecaptchaSettings();
+    return () => {
+      active = false;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
   }, []);
 
   const goToDashboard = useCallback((role: string) => {

@@ -23,6 +23,28 @@ if (-not $mongoReachable) {
     exit 1
 }
 
+function Test-ListeningPort([int]$Port) {
+    return [bool](Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
+}
+
+function Test-ApiReady {
+    try {
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health/" -TimeoutSec 2
+        return $health.status -eq "ok"
+    } catch {
+        return $false
+    }
+}
+
+function Test-FrontendReady {
+    try {
+        $response = Invoke-WebRequest -Uri "http://127.0.0.1:5173/login" -TimeoutSec 2 -UseBasicParsing
+        return $response.StatusCode -eq 200
+    } catch {
+        return $false
+    }
+}
+
 $envPath = Join-Path $backendDir ".env"
 if (-not (Test-Path -LiteralPath $envPath)) {
     Write-Host "Creating backend/.env from the example..." -ForegroundColor Cyan
@@ -43,10 +65,40 @@ foreach ($item in @(
     }
 }
 
-Write-Host "Starting Express API..." -ForegroundColor Green
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$backendDir'; npm start" -WorkingDirectory $backendDir
-Write-Host "Starting Vite frontend..." -ForegroundColor Green
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$frontendDir'; npm run dev" -WorkingDirectory $frontendDir
+if (Test-ListeningPort 8000) {
+    if (Test-ApiReady) {
+        Write-Host "Express API is already running on port 8000; reusing it." -ForegroundColor DarkGray
+    } else {
+        Write-Host "Port 8000 is occupied, but the University Attendance API health check failed." -ForegroundColor Red
+        Write-Host "Close the unrelated/stale process using port 8000, then run this launcher again." -ForegroundColor Yellow
+        exit 1
+    }
+} else {
+    Write-Host "Starting Express API..." -ForegroundColor Green
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$backendDir'; npm start" -WorkingDirectory $backendDir
+    $apiReady = $false
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        Start-Sleep -Seconds 1
+        if (Test-ApiReady) { $apiReady = $true; break }
+    }
+    if (-not $apiReady) {
+        Write-Host "The API did not become healthy on port 8000. Check the backend terminal for startup errors." -ForegroundColor Red
+        exit 1
+    }
+}
+
+if (Test-ListeningPort 5173) {
+    if (Test-FrontendReady) {
+        Write-Host "Vite frontend is already running on port 5173; reusing it." -ForegroundColor DarkGray
+    } else {
+        Write-Host "Port 5173 is occupied, but the Vite frontend could not be reached." -ForegroundColor Red
+        Write-Host "Close the unrelated/stale process using port 5173, then run this launcher again." -ForegroundColor Yellow
+        exit 1
+    }
+} else {
+    Write-Host "Starting Vite frontend..." -ForegroundColor Green
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$frontendDir'; npm run dev" -WorkingDirectory $frontendDir
+}
 Write-Host "Frontend: http://localhost:5173" -ForegroundColor Cyan
 Write-Host "Backend: http://127.0.0.1:8000" -ForegroundColor Cyan
 Write-Host "MongoDB: 127.0.0.1:27017" -ForegroundColor Cyan

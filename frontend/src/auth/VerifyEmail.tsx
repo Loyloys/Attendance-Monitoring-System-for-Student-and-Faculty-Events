@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { eventApi } from '../data/eventApi';
 
 export default function VerifyEmail() {
   const [params] = useSearchParams();
   const token = params.get('token') || '';
+  const verificationRequest = useRef<{ token: string; promise: ReturnType<typeof eventApi.verifyEmailSignup> } | null>(null);
   const [state, setState] = useState<{ loading: boolean; message: string; error: boolean }>({
     loading: true, message: 'Verifying your email link…', error: false,
   });
@@ -12,7 +13,10 @@ export default function VerifyEmail() {
   useEffect(() => {
     let active = true;
     if (!token) return () => { active = false; };
-    eventApi.verifyEmailSignup(token)
+    if (verificationRequest.current?.token !== token) {
+      verificationRequest.current = { token, promise: eventApi.verifyEmailSignup(token) };
+    }
+    verificationRequest.current.promise
       .then(result => { if (active) setState({ loading: false, message: result.message, error: false }); })
       .catch(caught => { if (active) setState({ loading: false, message: caught instanceof Error ? caught.message : 'This link is invalid or expired.', error: true }); });
     return () => { active = false; };
