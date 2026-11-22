@@ -41,6 +41,7 @@ import {
   getIntegrationStatuses,
   invalidateIntegrationStatus,
   validateAllIntegrations,
+  validateIntegrationDraft,
   validateIntegration,
 } from '../services/integrationValidationService.js';
 
@@ -73,6 +74,14 @@ export async function integrationStatus(request, response) {
 
 export async function validateIntegrationController(request, response) {
   response.json(await validateIntegration(request.params.provider, { userId: request.user?._id }, { force: true }));
+}
+
+export async function validateIntegrationDraftController(request, response) {
+  response.json(await validateIntegrationDraft(
+    request.params.provider,
+    request.body,
+    { userId: request.user?._id },
+  ));
 }
 
 export async function validateAllIntegrationsController(request, response) {

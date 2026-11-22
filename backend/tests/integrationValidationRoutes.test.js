@@ -27,9 +27,12 @@ test('integration health endpoints require administrator authentication and sett
   assert.equal(statuses.body.some(status => 'secret' in status || 'credentials' in status), false);
 
   const first = await send(admin, 'post', '/api/admin/settings/integrations/google_oauth/validate/', {});
-  const second = await send(admin, 'post', '/api/admin/settings/integrations/google_oauth/validate/', {});
+  const second = await send(admin, 'post', '/api/admin/settings/integrations/google_oauth/validate-draft/', {
+    clientId: '1234567890-draft.apps.googleusercontent.com',
+  });
   const limited = await send(admin, 'post', '/api/admin/settings/integrations/google_oauth/validate/', {});
   assert.equal(first.status, 200, JSON.stringify(first.body));
   assert.equal(second.status, 200, JSON.stringify(second.body));
+  assert.equal(second.body.status, 'PENDING');
   assert.equal(limited.status, 429);
 });

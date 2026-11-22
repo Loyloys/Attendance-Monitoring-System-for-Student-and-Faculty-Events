@@ -36,6 +36,21 @@ export type IntegrationProvider =
   | 'mongodb';
 
 export type GoogleClientIdProvider = 'signin' | 'drive' | 'calendar';
+export type IntegrationDraftProvider =
+  | 'google_oauth'
+  | 'google_calendar'
+  | 'google_drive'
+  | 'firebase_messaging'
+  | 'recaptcha'
+  | 'map_tiles';
+
+export type IntegrationDraftConfiguration = {
+  clientId?: string;
+  useEnvironmentDefault?: boolean;
+  firebaseWebConfig?: FirebaseWebConfig;
+  siteKey?: string;
+  tileProviderApiKey?: string;
+};
 
 export type IntegrationValidationStatus =
   | 'NOT_CONFIGURED'
@@ -58,6 +73,9 @@ export interface IntegrationStatus {
 }
 
 export type IntegrationValidationResult = IntegrationStatus;
+export type IntegrationDraftValidationResult = Omit<IntegrationValidationResult, 'provider'> & {
+  provider: IntegrationDraftProvider;
+};
 
 /**
  * GST006: how usable the current code actually is right now.
@@ -617,6 +635,12 @@ export const eventApi = {
       method: 'POST',
       body: '{}',
     });
+  },
+  validateIntegrationDraft(provider: IntegrationDraftProvider, draft: IntegrationDraftConfiguration) {
+    return requestJson<IntegrationDraftValidationResult>(
+      `/admin/settings/integrations/${encodeURIComponent(provider)}/validate-draft/`,
+      { method: 'POST', body: JSON.stringify(draft) },
+    );
   },
   validateAllIntegrations() {
     return requestJson<IntegrationValidationResult[]>('/admin/settings/integrations/validate-all/', {

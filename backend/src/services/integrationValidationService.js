@@ -17,6 +17,7 @@ import {
   googleSignInClientIdStatus,
   googleOAuthStatus,
   recaptchaStatus,
+  validateFirebaseWebConfig,
 } from './systemSettingsService.js';
 
 export const INTEGRATION_STATUSES = Object.freeze([
@@ -199,12 +200,23 @@ async function fetchWithTimeout(url, options = {}) {
   }
 }
 
-async function validateGoogleOAuth() {
-  const { clientId, available } = await googleSignInClientIdStatus();
+async function validateGoogleOAuth(context = {}) {
+  const saved = await googleSignInClientIdStatus();
+  const clientId = context.draftClientId ?? saved.clientId;
+  const available = saved.available;
   if (!available) throw new ValidationFailure('CONNECTION_ERROR', 'Google OAuth settings could not be read.', 'Check the MongoDB connection and retry.');
   if (!clientId) return safeResult('google_oauth', 'NOT_CONFIGURED', false, 'Google Sign-in is not configured.', 'Set CUSTOM_GOOGLE_CLIENT_ID in the backend environment.');
   if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
-    return safeResult('google_oauth', 'INVALID', false, 'The configured Google OAuth Client ID has an invalid format.', 'Use the web application Client ID from the intended Google Cloud project.');
+    return safeResult('google_oauth', 'INVALID', false, 'The Google OAuth Client ID has an invalid format.', 'Use the web application Client ID from the intended Google Cloud project.');
+  }
+  if (context.draftClientId && context.draftClientId !== saved.clientId) {
+    return safeResult(
+      'google_oauth',
+      'PENDING',
+      true,
+      'The draft Client ID format is valid, but Google OAuth cannot be confirmed until a real sign-in flow uses it.',
+      'Apply the Client ID, then complete a real Google sign-in to verify the audience and token checks.',
+    );
   }
   const setting = await googleOAuthStatus();
   if (!setting.available) throw new ValidationFailure('CONNECTION_ERROR', 'Google OAuth settings could not be read.', 'Check the MongoDB connection and retry.');
@@ -231,13 +243,23 @@ async function validateGoogleCalendar(context = {}) {
     redirectUri,
     missing: oauthMissing,
   } = await googleOAuthConfiguration('calendar');
+  const candidateClientId = context.draftClientId ?? clientId;
   const calendarId = calendarIdProvider();
-  const missing = [...oauthMissing];
+  const missing = context.draftClientId
+    ? oauthMissing.filter(item => !item.includes('CLIENT_ID') && !item.includes('Client ID'))
+    : [...oauthMissing];
   if (!calendarId) missing.push('GOOGLE_CALENDAR_ID for the institution-shared Calendar');
   if (missing.length) {
+    const invalidConfiguration = missing.find(item => /invalid|must be an absolute URL matching/i.test(item));
+    if (invalidConfiguration) {
+      return safeResult('google_calendar', 'INVALID', false, `Google Calendar configuration is invalid: ${invalidConfiguration}.`, 'Correct the backend OAuth Client ID, redirect URI, or encryption configuration and validate again.');
+    }
     return safeResult('google_calendar', 'NOT_CONFIGURED', false, `Google Calendar is missing ${missing.join(', ')}.`, 'Configure the listed backend values. The redirect URI must exactly match the Google Cloud OAuth client.');
   }
-  if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
+  if (!candidateClientId) {
+    return safeResult('google_calendar', 'NOT_CONFIGURED', false, 'Google Calendar has no Client ID configured.', 'Enter a valid Calendar web Client ID or restore its backend environment default.');
+  }
+  if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(candidateClientId)) {
     return safeResult('google_calendar', 'INVALID', false, 'The Google Calendar Client ID has an invalid format.', 'Use the web application Client ID paired with GOOGLE_CALENDAR_CLIENT_SECRET.');
   }
   let redirect;
@@ -257,6 +279,16 @@ async function validateGoogleCalendar(context = {}) {
     || redirect.hash
   ) {
     return safeResult('google_calendar', 'INVALID', false, 'The Calendar redirect URI does not match this application callback.', 'Set GOOGLE_CALENDAR_REDIRECT_URI to the exact /api/auth/google/calendar/callback/ URL registered in Google Cloud.');
+  }
+
+  if (context.draftClientId && candidateClientId !== clientId) {
+    return safeResult(
+      'google_calendar',
+      'PENDING',
+      true,
+      'The draft Calendar Client ID and server configuration are structurally valid, but its secret pairing and OAuth authorization cannot be verified before connecting.',
+      'Apply the Client ID, then connect or reconnect Google Calendar to verify the matching secret and permissions.',
+    );
   }
 
   if (!context.userId) {
@@ -334,16 +366,29 @@ async function validateGoogleDrive(context = {}) {
     redirectUri,
     missing,
   } = await googleOAuthConfiguration('drive');
+  const candidateClientId = context.draftClientId ?? clientId;
   if (missing.length) {
-    return safeResult(
-      'google_drive',
-      'NOT_CONFIGURED',
-      false,
-      `Google Drive is missing required OAuth configuration: ${missing.join(', ')}.`,
-      'Configure the listed backend settings. GOOGLE_DRIVE_REDIRECT_URI must be the exact callback URL registered for the Drive OAuth client.',
-    );
+    const remainingMissing = context.draftClientId
+      ? missing.filter(item => !item.includes('CLIENT_ID') && !item.includes('Client ID'))
+      : missing;
+    if (remainingMissing.length) {
+      const invalidConfiguration = remainingMissing.find(item => /invalid|must be an absolute URL matching/i.test(item));
+      if (invalidConfiguration) {
+        return safeResult('google_drive', 'INVALID', false, `Google Drive configuration is invalid: ${invalidConfiguration}.`, 'Correct the backend OAuth Client ID, redirect URI, or encryption configuration and validate again.');
+      }
+      return safeResult(
+        'google_drive',
+        'NOT_CONFIGURED',
+        false,
+        `Google Drive is missing required OAuth configuration: ${remainingMissing.join(', ')}.`,
+        'Configure the listed backend settings. GOOGLE_DRIVE_REDIRECT_URI must be the exact callback URL registered for the Drive OAuth client.',
+      );
+    }
   }
-  if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
+  if (!candidateClientId) {
+    return safeResult('google_drive', 'NOT_CONFIGURED', false, 'Google Drive has no Client ID configured.', 'Enter a valid Drive web Client ID or restore its backend environment default.');
+  }
+  if (!/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(candidateClientId)) {
     return safeResult(
       'google_drive',
       'INVALID',
@@ -359,6 +404,15 @@ async function validateGoogleDrive(context = {}) {
       false,
       'The Google Drive redirect URI does not match this application callback.',
       'Set GOOGLE_DRIVE_REDIRECT_URI to the exact /api/auth/google/drive/callback/ URL registered in Google Cloud.',
+    );
+  }
+  if (context.draftClientId && candidateClientId !== clientId) {
+    return safeResult(
+      'google_drive',
+      'PENDING',
+      true,
+      'The draft Drive Client ID and server configuration are structurally valid, but its secret pairing and OAuth authorization cannot be verified before connecting.',
+      'Apply the Client ID, then connect or reconnect Google Drive to verify the matching secret and permissions.',
     );
   }
   if (!context.userId) {
@@ -479,7 +533,7 @@ function parseFirebaseServiceAccount() {
   return { status: 'VALID', credentials };
 }
 
-async function validateFirebaseMessaging() {
+async function validateFirebaseMessaging(context = {}) {
   const serviceAccount = parseFirebaseServiceAccount();
   if (serviceAccount.status !== 'VALID') {
     return safeResult('firebase_messaging', serviceAccount.status, false, serviceAccount.message, 'Set valid Firebase service-account JSON on the backend. Do not paste it into frontend or Administrator Settings.');
@@ -487,9 +541,22 @@ async function validateFirebaseMessaging() {
   if (!env.fcmTokenEncryptionKey || env.fcmTokenEncryptionKey.length < 32) {
     return safeResult('firebase_messaging', 'NOT_CONFIGURED', false, 'FCM token encryption is not configured.', 'Set FCM_TOKEN_ENCRYPTION_KEY to a private value of at least 32 characters on the backend.');
   }
-  const webStatus = await firebaseWebConfigStatus();
-  if (!webStatus.firebaseWebConfigAvailable) {
-    throw new ValidationFailure('CONNECTION_ERROR', 'Firebase browser configuration could not be read.', 'Check the MongoDB connection and retry.');
+  let webStatus;
+  if (Object.hasOwn(context, 'firebaseWebConfig')) {
+    try {
+      webStatus = {
+        firebaseWebConfig: validateFirebaseWebConfig(context.firebaseWebConfig),
+        firebaseWebConfigConfigured: true,
+        firebaseWebConfigAvailable: true,
+      };
+    } catch (error) {
+      return safeResult('firebase_messaging', 'INVALID', false, error.message, 'Correct the Firebase web configuration and validate it again. No configuration was saved.');
+    }
+  } else {
+    webStatus = await firebaseWebConfigStatus();
+    if (!webStatus.firebaseWebConfigAvailable) {
+      throw new ValidationFailure('CONNECTION_ERROR', 'Firebase browser configuration could not be read.', 'Check the MongoDB connection and retry.');
+    }
   }
   const webConfig = webStatus.firebaseWebConfig;
   let browserConfigurationUnavailable = false;
@@ -554,13 +621,21 @@ export async function assertFirebaseMessagingReady() {
   }
 }
 
-async function validateRecaptcha() {
+async function validateRecaptcha(context = {}) {
   const status = await recaptchaStatus();
   if (!status.available) throw new ValidationFailure('CONNECTION_ERROR', 'reCAPTCHA settings could not be read.', 'Check the MongoDB connection and retry.');
-  const siteKey = typeof status.siteKey === 'string' && status.siteKey.trim();
+  const isDraft = Object.hasOwn(context, 'siteKey');
+  const siteKeyValue = isDraft ? context.siteKey : status.siteKey;
+  if (isDraft && (typeof siteKeyValue !== 'string' || siteKeyValue.length > 512)) {
+    return safeResult('recaptcha', 'INVALID', false, 'The reCAPTCHA site key must be a string no longer than 512 characters.', 'Enter a valid public reCAPTCHA site key. No configuration was saved.');
+  }
+  const siteKey = typeof siteKeyValue === 'string' && siteKeyValue.trim();
   const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
   if (!secretKey) {
     return safeResult('recaptcha', 'NOT_CONFIGURED', false, 'reCAPTCHA is missing its backend secret key.', 'Configure RECAPTCHA_SECRET_KEY on the backend.');
+  }
+  if (isDraft && !siteKey) {
+    return safeResult('recaptcha', 'NOT_CONFIGURED', false, 'The reCAPTCHA site key is empty.', 'Enter the public site key. A real login challenge is required to verify the key pair.');
   }
   if (!siteKey) {
     return safeResult(
@@ -569,6 +644,15 @@ async function validateRecaptcha() {
       false,
       'The backend secret is configured, but no Admin-saved public site key is available for health verification.',
       'Save the public site key in Administrator Settings, then complete a real login CAPTCHA challenge. A key format check or frontend environment fallback alone cannot verify provider access.',
+    );
+  }
+  if (isDraft && siteKey.trim() !== status.siteKey.trim()) {
+    return safeResult(
+      'recaptcha',
+      'PENDING',
+      true,
+      'The draft reCAPTCHA site key is present, but its pairing with the backend secret can only be verified with a real user-submitted CAPTCHA token.',
+      'Apply the site key, then complete a real login CAPTCHA challenge to verify the key pair.',
     );
   }
   const verifiedAt = await readFlowVerification('recaptcha');
@@ -686,6 +770,91 @@ function validateProvider(provider) {
   if (!PROVIDERS.includes(provider)) {
     throw Object.assign(new Error('Unknown integration provider.'), { status: 404 });
   }
+}
+
+const DRAFT_PROVIDERS = new Set([
+  'google_oauth',
+  'google_calendar',
+  'google_drive',
+  'firebase_messaging',
+  'recaptcha',
+  'map_tiles',
+]);
+
+function draftResult(provider, status, configured, message, troubleshooting) {
+  return withTimes(safeResult(provider, status, configured, message, troubleshooting), new Date());
+}
+
+function onlyDraftFields(draft, allowedFields) {
+  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return false;
+  return Object.keys(draft).every(field => allowedFields.includes(field));
+}
+
+export async function validateIntegrationDraft(provider, draft, context = {}) {
+  if (!DRAFT_PROVIDERS.has(provider)) {
+    throw Object.assign(new Error('Unknown editable integration provider.'), { status: 404 });
+  }
+  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) {
+    return draftResult(provider, 'INVALID', false, 'A draft configuration object is required.', 'Correct the draft fields and validate again.');
+  }
+
+  let result;
+  try {
+    if (['google_oauth', 'google_calendar', 'google_drive'].includes(provider)) {
+      if (!onlyDraftFields(draft, ['clientId', 'useEnvironmentDefault'])) {
+        return draftResult(provider, 'INVALID', false, 'Only the Client ID or environment-default option is accepted.', 'Remove unsupported fields and validate again.');
+      }
+      const useEnvironmentDefault = draft.useEnvironmentDefault === true;
+      if (draft.useEnvironmentDefault !== undefined && typeof draft.useEnvironmentDefault !== 'boolean') {
+        return draftResult(provider, 'INVALID', false, 'useEnvironmentDefault must be a boolean.', 'Correct the draft fields and validate again.');
+      }
+      if (useEnvironmentDefault && Object.hasOwn(draft, 'clientId')) {
+        return draftResult(provider, 'INVALID', false, 'Choose either a Client ID or the environment default.', 'Correct the draft fields and validate again.');
+      }
+      const environmentClientId = provider === 'google_oauth'
+        ? env.googleSignInClientId
+        : provider === 'google_calendar'
+          ? env.googleCalendarClientId
+          : env.googleDriveClientId;
+      const clientId = useEnvironmentDefault ? environmentClientId : draft.clientId;
+      if (typeof clientId !== 'string' || clientId.length > 512) {
+        return draftResult(provider, 'INVALID', false, 'A Client ID string no longer than 512 characters is required.', 'Enter a valid web application Client ID and validate again.');
+      }
+      const validationContext = { ...context, draftClientId: clientId.trim() };
+      if (provider === 'google_oauth') result = await validateGoogleOAuth(validationContext);
+      else if (provider === 'google_calendar') result = await validateGoogleCalendar(validationContext);
+      else result = await validateGoogleDrive(validationContext);
+    } else if (provider === 'recaptcha') {
+      if (!onlyDraftFields(draft, ['siteKey'])) {
+        return draftResult(provider, 'INVALID', false, 'Only the reCAPTCHA site key can be validated here.', 'Remove unsupported fields and validate again.');
+      }
+      result = await validateRecaptcha({ ...context, siteKey: draft.siteKey });
+    } else if (provider === 'firebase_messaging') {
+      if (!onlyDraftFields(draft, ['firebaseWebConfig'])) {
+        return draftResult(provider, 'INVALID', false, 'Only Firebase browser configuration can be validated here.', 'Remove unsupported fields and validate again.');
+      }
+      result = await validateFirebaseMessaging({ ...context, firebaseWebConfig: draft.firebaseWebConfig });
+    } else {
+      if (!onlyDraftFields(draft, ['tileProviderApiKey'])) {
+        return draftResult(provider, 'INVALID', false, 'Only the tile-provider API key can be validated here.', 'Remove unsupported fields and validate again.');
+      }
+      if (typeof draft.tileProviderApiKey !== 'string' || draft.tileProviderApiKey.length > 4096) {
+        return draftResult(provider, 'INVALID', false, 'The tile-provider API key must be a string no longer than 4096 characters.', 'Correct the draft key and validate again.');
+      }
+      result = safeResult(
+        'map_tiles',
+        'PENDING',
+        Boolean(draft.tileProviderApiKey.trim()),
+        'The draft was received, but the current OpenStreetMap tile layer does not use this key, so no provider validation is available.',
+        'The key can be saved, but it will have no effect until a tile provider that accepts it is configured.',
+      );
+    }
+  } catch (error) {
+    const failure = validationFailure(error);
+    result = safeResult(provider, failure.status, true, failure.message, failure.troubleshooting);
+  }
+
+  return withTimes(result, new Date());
 }
 
 export async function validateIntegration(provider, context = {}, options = {}) {

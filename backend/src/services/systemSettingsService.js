@@ -316,7 +316,7 @@ export async function setPushNotificationsSettingStatus(enabled, actor) {
   }
 }
 
-function validateFirebaseWebConfig(config) {
+export function validateFirebaseWebConfig(config) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
     throw new AppError(400, 'A Firebase web configuration object is required.');
   }

@@ -34,6 +34,7 @@ vi.mock('../src/data/eventApi', () => ({
     verifyAdminSettingsEmailCode: vi.fn(),
     integrationStatuses: vi.fn(),
     validateIntegration: vi.fn(),
+    validateIntegrationDraft: vi.fn(),
     validateAllIntegrations: vi.fn(),
   },
 }));
@@ -67,6 +68,7 @@ const mockSendAdminSettingsEmailCode = eventApi.sendAdminSettingsEmailCode as Re
 const mockVerifyAdminSettingsEmailCode = eventApi.verifyAdminSettingsEmailCode as ReturnType<typeof vi.fn>;
 const mockIntegrationStatuses = eventApi.integrationStatuses as ReturnType<typeof vi.fn>;
 const mockValidateIntegration = eventApi.validateIntegration as ReturnType<typeof vi.fn>;
+const mockValidateIntegrationDraft = eventApi.validateIntegrationDraft as ReturnType<typeof vi.fn>;
 const mockValidateAllIntegrations = eventApi.validateAllIntegrations as ReturnType<typeof vi.fn>;
 
 const firebaseWebConfig = {
@@ -95,6 +97,17 @@ beforeEach(() => {
     status: 'VALID',
     configured: true,
     message: 'Provider check passed.',
+    lastChecked: new Date().toISOString(),
+    nextCheck: new Date(Date.now() + 60_000).toISOString(),
+    troubleshooting: 'No action required.',
+  }));
+  mockValidateIntegrationDraft.mockImplementation(async (provider: string) => ({
+    provider,
+    status: provider === 'map_tiles' ? 'PENDING' : 'VALID',
+    configured: provider !== 'map_tiles',
+    message: provider === 'map_tiles'
+      ? 'The current OpenStreetMap tile layer does not use this key; no provider check is available.'
+      : 'Draft validation passed.',
     lastChecked: new Date().toISOString(),
     nextCheck: new Date(Date.now() + 60_000).toISOString(),
     troubleshooting: 'No action required.',
@@ -375,6 +388,14 @@ describe('SettingsSection', () => {
   });
 
   it('enables and disables Firebase Cloud Messaging from settings', async () => {
+    mockPushNotificationSettings.mockResolvedValue({
+      enabled: false,
+      available: true,
+      configured: true,
+      firebaseWebConfig,
+      firebaseWebConfigConfigured: true,
+      firebaseWebConfigAvailable: true,
+    });
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     const checkbox = screen.getByLabelText('Enable Firebase Cloud Messaging');
@@ -429,7 +450,7 @@ describe('SettingsSection', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 
     expect(configInput).toHaveValue(configValue);
-    expect(screen.getByRole('status')).toHaveTextContent('Firebase Cloud Messaging: CONNECTION_ERROR');
+    expect(screen.getByText(/Firebase Cloud Messaging: CONNECTION_ERROR/)).toBeInTheDocument();
     expect(document.body).not.toHaveTextContent('private-health-error-value');
   });
 
@@ -549,6 +570,51 @@ describe('SettingsSection', () => {
     );
   });
 
+  it('prevalidates a draft Client ID, allows pending with a warning, and reuses the result on save', async () => {
+    mockValidateIntegrationDraft.mockResolvedValue({
+      provider: 'google_oauth',
+      status: 'PENDING',
+      configured: true,
+      message: 'A real Google sign-in is required to verify this Client ID.',
+      lastChecked: new Date().toISOString(),
+      nextCheck: new Date(Date.now() + 60_000).toISOString(),
+      troubleshooting: 'Complete a real sign-in after applying.',
+    });
+    await renderSettings();
+    const clientId = '4444444444-entered-signin.apps.googleusercontent.com';
+    fireEvent.change(screen.getByLabelText('Google Sign-in client ID'), { target: { value: clientId } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate Google Sign-in client ID' }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(mockValidateIntegrationDraft).toHaveBeenCalledWith('google_oauth', { clientId });
+    expect(screen.getByText(/Validation: PENDING/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Google Sign-in client ID' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(mockValidateIntegrationDraft).toHaveBeenCalledOnce();
+    expect(mockUpdateGoogleClientId).toHaveBeenCalledWith('signin', clientId);
+    expect(screen.getByText(/Draft validation pending/)).toBeInTheDocument();
+  });
+
+  it('blocks applying a draft Client ID when validation reports invalid', async () => {
+    mockValidateIntegrationDraft.mockResolvedValue({
+      provider: 'google_oauth',
+      status: 'INVALID',
+      configured: false,
+      message: 'The Google OAuth Client ID has an invalid format.',
+      lastChecked: new Date().toISOString(),
+      nextCheck: new Date(Date.now() + 60_000).toISOString(),
+      troubleshooting: 'Use a web application Client ID.',
+    });
+    await renderSettings();
+    fireEvent.change(screen.getByLabelText('Google Sign-in client ID'), { target: { value: 'invalid' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Google Sign-in client ID' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Validation failed');
+    expect(mockSendAdminSettingsEmailCode).not.toHaveBeenCalled();
+    expect(mockUpdateGoogleClientId).not.toHaveBeenCalled();
+  });
+
   it('keeps provider authorization readiness independent in Settings', async () => {
     mockGoogleDriveSettings.mockResolvedValue({
       configured: true, connected: false, reconnectRequired: true, enabled: true, settingAvailable: true, missing: [],
@@ -603,7 +669,7 @@ describe('SettingsSection', () => {
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(false, 'test-public-site-key');
-    expect(screen.getByRole('status')).toHaveTextContent('reCAPTCHA site key saved.');
+    expect(screen.getByText(/reCAPTCHA site key saved/)).toBeInTheDocument();
     expect(mockValidateIntegration).toHaveBeenCalledWith('recaptcha');
   });
 
@@ -627,8 +693,8 @@ describe('SettingsSection', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 
     expect(input).toHaveValue('changed-public-site-key');
-    expect(screen.getByRole('status')).toHaveTextContent('reCAPTCHA: INVALID');
-    expect(screen.getByRole('status')).toHaveClass('bg-amber-50');
+    const notice = screen.getByText(/reCAPTCHA: INVALID/).closest('[role="status"]');
+    expect(notice).toHaveClass('bg-amber-50');
   });
 
   it('resets reCAPTCHA to disabled and frontend site-key defaults', async () => {
@@ -710,9 +776,9 @@ describe('SettingsSection', () => {
 
     expect(mockUpdateMapPickerSettings).toHaveBeenCalledWith(true, 'test-map-provider-key');
     expect(apiKeyInput).toHaveValue('test-map-provider-key');
-    expect(screen.getByRole('status')).toHaveTextContent('Tile provider API key saved securely.');
-    expect(screen.getByRole('status')).toHaveTextContent('no provider check');
-    expect(screen.getByRole('status')).not.toHaveTextContent('test-map-provider-key');
+    const notice = screen.getByText(/Tile provider API key saved securely/).closest('[role="status"]');
+    expect(notice).toHaveTextContent('no provider check');
+    expect(notice).not.toHaveTextContent('test-map-provider-key');
   });
 
   it('shows an error when the tile provider key cannot be saved', async () => {

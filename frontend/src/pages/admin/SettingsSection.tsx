@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   eventApi,
   type FirebaseWebConfig,
+  type IntegrationDraftConfiguration,
+  type IntegrationDraftProvider,
+  type IntegrationDraftValidationResult,
   type GoogleClientIdProvider,
   type IntegrationProvider,
   type IntegrationStatus,
@@ -32,6 +35,16 @@ const googleClientIdLabels: Record<GoogleClientIdProvider, string> = {
   drive: 'Google Drive',
   calendar: 'Google Calendar',
 };
+function draftValidationKey(provider: IntegrationDraftProvider, draft: IntegrationDraftConfiguration) {
+  return `${provider}:${JSON.stringify(draft)}`;
+}
+
+function preApplyValidationNotice(result: IntegrationDraftValidationResult) {
+  return result.status === 'VALID'
+    ? 'Draft validation passed before applying.'
+    : `Draft validation ${result.status.replaceAll('_', ' ').toLowerCase()}: ${result.message}`;
+}
+
 function googleClientIdRequestError(error: unknown, fallback: string) {
   const message = error instanceof Error ? error.message : fallback;
   return /not found|404/i.test(message)
@@ -49,8 +62,11 @@ function GoogleClientIdField({
   notice,
   onChange,
   onSave,
+  onValidate,
   onReset,
   onRetry,
+  validation,
+  validating,
 }: {
   provider: GoogleClientIdProvider;
   value: string;
@@ -61,8 +77,11 @@ function GoogleClientIdField({
   notice: string;
   onChange: (value: string) => void;
   onSave: () => void;
+  onValidate: () => void;
   onReset: () => void;
   onRetry: () => void;
+  validation?: IntegrationDraftValidationResult;
+  validating: boolean;
 }) {
   const label = googleClientIdLabels[provider];
   const inputId = `google-${provider}-client-id`;
@@ -83,6 +102,14 @@ function GoogleClientIdField({
           />
           <button
             type="button"
+            className="rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:opacity-50"
+            onClick={onValidate}
+            disabled={saving || validating}
+          >
+            {validating ? 'Validating…' : `Validate ${label} client ID`}
+          </button>
+          <button
+            type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:opacity-50"
             onClick={onSave}
             disabled={saving}
@@ -95,6 +122,12 @@ function GoogleClientIdField({
           {' '}The field is masked. Client secrets remain backend-only; reset affects only this integration.
           {provider !== 'signin' && ' A changed ID must be paired with this provider’s backend secret and may require reconnection.'}
         </p>
+        {validation && <p
+          role="status"
+          className={`mt-3 rounded-lg border p-3 text-xs leading-5 ${settingsNoticeClass(validation.status, validation.message)}`}
+        >
+          Validation: {validation.status.replaceAll('_', ' ')} — {validation.message}
+        </p>}
         <button
           type="button"
           className="mt-3 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:opacity-50"
@@ -199,6 +232,9 @@ export default function SettingsSection() {
   const [integrationError, setIntegrationError] = useState('');
   const [integrationNotice, setIntegrationNotice] = useState('');
   const [integrationNoticeTone, setIntegrationNoticeTone] = useState<'success' | 'warning'>('success');
+  const [draftValidationResults, setDraftValidationResults] = useState<Record<string, IntegrationDraftValidationResult>>({});
+  const [draftValidationInProgress, setDraftValidationInProgress] = useState<string | null>(null);
+  const draftValidationCache = useRef(new Map<string, { result: IntegrationDraftValidationResult; checkedAt: number }>());
   const apiHealthTriggerRef = useRef<HTMLButtonElement>(null);
   const apiHealthDialogRef = useRef<HTMLDivElement>(null);
   const apiHealthCloseRef = useRef<HTMLButtonElement>(null);
@@ -242,6 +278,42 @@ export default function SettingsSection() {
     setEmailCodePurpose('settings_change');
     return new Promise<boolean>(resolve => { emailCodeResolver.current = resolve; });
   };
+
+  const runDraftValidation = async (
+    provider: IntegrationDraftProvider,
+    draft: IntegrationDraftConfiguration,
+  ) => {
+    const key = draftValidationKey(provider, draft);
+    setDraftValidationInProgress(key);
+    try {
+      const result = await eventApi.validateIntegrationDraft(provider, draft);
+      setDraftValidationResults(previous => ({ ...previous, [key]: result }));
+      draftValidationCache.current.set(key, { result, checkedAt: Date.now() });
+      return result;
+    } finally {
+      setDraftValidationInProgress(null);
+    }
+  };
+
+  const validateBeforeApply = async (
+    provider: IntegrationDraftProvider,
+    draft: IntegrationDraftConfiguration,
+  ) => {
+    const key = draftValidationKey(provider, draft);
+    const cached = draftValidationCache.current.get(key);
+    const result = cached && Date.now() - cached.checkedAt < 60_000
+      ? cached.result
+      : await runDraftValidation(provider, draft);
+    if (result.status === 'INVALID') {
+      throw new Error(`Validation failed: ${result.message} ${result.troubleshooting}`);
+    }
+    return result;
+  };
+
+  const draftValidationFor = (
+    provider: IntegrationDraftProvider,
+    draft: IntegrationDraftConfiguration,
+  ) => draftValidationResults[draftValidationKey(provider, draft)];
 
   const loadIntegrationStatuses = useCallback(async () => {
     setIntegrationLoading(true);
@@ -487,6 +559,19 @@ export default function SettingsSection() {
       return false;
     }
   })();
+  const firebaseWebConfigDraft = (() => {
+    try {
+      return parseFirebaseWebConfig(firebaseWebConfigInput);
+    } catch {
+      return null;
+    }
+  })();
+  const firebaseDraftValidationKey = firebaseWebConfigDraft
+    ? draftValidationKey('firebase_messaging', { firebaseWebConfig: firebaseWebConfigDraft })
+    : '';
+  const firebaseDraftValidation = firebaseWebConfigDraft
+    ? draftValidationFor('firebase_messaging', { firebaseWebConfig: firebaseWebConfigDraft })
+    : undefined;
 
   const loadPushNotifications = useCallback(async () => {
     setPushLoading(true);
@@ -674,6 +759,9 @@ export default function SettingsSection() {
     setOauthError('');
     setOauthNotice('');
     try {
+      const preflight = value
+        ? await validateBeforeApply('google_oauth', { clientId: googleClientIds.signin })
+        : null;
       if (!await requestSettingsChangeApproval()) return;
       const result = await eventApi.updateGoogleOAuthSettings(value);
       if (!result.available) throw new Error('The setting could not be confirmed. Google sign-in remains disabled.');
@@ -683,7 +771,7 @@ export default function SettingsSection() {
       const notice = value && !configured
         ? 'Saved. Google sign-in remains unavailable until its backend Client ID and access policy are configured.'
         : `Google sign-in has been ${value ? 'enabled' : 'disabled'} for sign-in and signup.`;
-      setOauthNotice(`${notice} ${savedIntegrationSummary(statuses)}`);
+      setOauthNotice(`${notice} ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${savedIntegrationSummary(statuses)}`);
     } catch (caught) {
       setOauthError(caught instanceof Error ? caught.message : 'The setting could not be saved.');
     } finally {
@@ -696,6 +784,15 @@ export default function SettingsSection() {
     setGoogleClientIdErrors(previous => ({ ...previous, [provider]: '' }));
     setGoogleClientIdNotices(previous => ({ ...previous, [provider]: '' }));
     try {
+      const validationProvider: IntegrationDraftProvider = provider === 'signin'
+        ? 'google_oauth'
+        : provider === 'calendar'
+          ? 'google_calendar'
+          : 'google_drive';
+      const preflight = await validateBeforeApply(
+        validationProvider,
+        reset ? { useEnvironmentDefault: true } : { clientId: googleClientIds[provider] },
+      );
       if (!await requestSettingsChangeApproval()) return;
       const result = reset
         ? await eventApi.resetGoogleClientId(provider)
@@ -710,10 +807,10 @@ export default function SettingsSection() {
       setGoogleClientIdNotices(previous => ({
         ...previous,
         [provider]: reset
-          ? `${label} Client ID reset to its backend environment default. Existing authorization data was retained.`
+          ? `${label} Client ID reset to its backend environment default. Existing authorization data was retained. ${preApplyValidationNotice(preflight)}`
           : provider === 'signin'
-            ? `${label} Client ID saved. A real Google sign-in is required to verify authorization.`
-            : `${label} Client ID saved for this integration only. Its pairing with the backend-only secret must be verified by connecting or reconnecting; existing authorization data was retained.`,
+            ? `${label} Client ID saved. A real Google sign-in is required to verify authorization. ${preApplyValidationNotice(preflight)}`
+            : `${label} Client ID saved for this integration only. Its pairing with the backend-only secret must be verified by connecting or reconnecting; existing authorization data was retained. ${preApplyValidationNotice(preflight)}`,
       }));
     } catch (caught) {
       setGoogleClientIdErrors(previous => ({
@@ -725,11 +822,31 @@ export default function SettingsSection() {
     }
   };
 
+  const validateGoogleClientId = async (provider: GoogleClientIdProvider) => {
+    const validationProvider: IntegrationDraftProvider = provider === 'signin'
+      ? 'google_oauth'
+      : provider === 'calendar'
+        ? 'google_calendar'
+        : 'google_drive';
+    setGoogleClientIdErrors(previous => ({ ...previous, [provider]: '' }));
+    try {
+      await runDraftValidation(validationProvider, { clientId: googleClientIds[provider] });
+    } catch (caught) {
+      setGoogleClientIdErrors(previous => ({
+        ...previous,
+        [provider]: googleClientIdRequestError(caught, `${googleClientIdLabels[provider]} Client ID could not be validated.`),
+      }));
+    }
+  };
+
   const saveRecaptcha = async (enabled: boolean, siteKey = recaptchaSiteKey, reset = false) => {
     setRecaptchaSaving(true);
     setRecaptchaError('');
     setRecaptchaNotice('');
     try {
+      const preflight = enabled || siteKey.trim()
+        ? await validateBeforeApply('recaptcha', { siteKey })
+        : null;
       if (!await requestSettingsChangeApproval()) return;
       const wasEnabled = recaptchaEnabled;
       const result = await eventApi.updateRecaptchaSettings(enabled, siteKey);
@@ -745,13 +862,13 @@ export default function SettingsSection() {
       const statuses = await validateSavedIntegrations(['recaptcha']);
       const healthSummary = savedIntegrationSummary(statuses);
       if (reset) {
-        setRecaptchaNotice(`reCAPTCHA was reset to defaults. Login verification is disabled and the site key falls back to frontend configuration. ${healthSummary}`);
+        setRecaptchaNotice(`reCAPTCHA was reset to defaults. Login verification is disabled and the site key falls back to frontend configuration. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
       } else if (enabled !== wasEnabled) {
         setRecaptchaNotice(enabled
-          ? `reCAPTCHA is now required on password login. Users must complete a configured checkbox before signing in. ${healthSummary}`
-          : `reCAPTCHA is no longer required on password login. ${healthSummary}`);
+          ? `reCAPTCHA is now required on password login. Users must complete a configured checkbox before signing in. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`
+          : `reCAPTCHA is no longer required on password login. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
       } else {
-        setRecaptchaNotice(`reCAPTCHA site key saved. ${healthSummary}`);
+        setRecaptchaNotice(`reCAPTCHA site key saved. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
       }
     } catch (caught) {
       setRecaptchaError(caught instanceof Error ? caught.message : 'The setting could not be saved.');
@@ -765,6 +882,9 @@ export default function SettingsSection() {
     setMapPickerError('');
     setMapPickerNotice('');
     try {
+      const preflight = value
+        ? await validateBeforeApply('map_tiles', { tileProviderApiKey })
+        : null;
       if (!await requestSettingsChangeApproval()) return;
       const result = reset
         ? await eventApi.updateMapPickerSettings(value, '')
@@ -778,7 +898,7 @@ export default function SettingsSection() {
       if (reset) {
         setMapPickerNotice('Venue map picker was reset to its default hidden state and the unused tile-provider key was cleared.');
       } else if (value) {
-        setMapPickerNotice('Venue map picker is now shown in the event form.');
+        setMapPickerNotice(`Venue map picker is now shown in the event form. ${preflight ? preApplyValidationNotice(preflight) : ''}`);
       } else {
         setMapPickerNotice('Venue map picker is hidden. Saved venues and manual entry remain available.');
       }
@@ -795,12 +915,15 @@ export default function SettingsSection() {
     setMapPickerError('');
     setMapPickerNotice('');
     try {
+      const preflight = apiKey.trim()
+        ? await validateBeforeApply('map_tiles', { tileProviderApiKey: apiKey })
+        : null;
       if (!await requestSettingsChangeApproval()) return;
       const result = await eventApi.updateMapPickerSettings(mapPickerEnabled, apiKey);
       if (!result.available) throw new Error('The key setting could not be confirmed.');
       setTileProviderKeyConfigured(result.tileProviderKeyConfigured);
       setMapPickerNotice(result.tileProviderKeyConfigured
-        ? 'Tile provider API key saved securely. It is masked in this field, but the current OpenStreetMap tiles do not use it and API Health has no provider check for it.'
+        ? `Tile provider API key saved securely. It is masked in this field. ${preflight ? preApplyValidationNotice(preflight) : ''}`
         : 'Tile provider API key cleared. OpenStreetMap tiles remain unchanged.');
     } catch (caught) {
       setMapPickerError(caught instanceof Error ? caught.message : 'The tile provider API key could not be saved.');
@@ -814,6 +937,9 @@ export default function SettingsSection() {
     setCalendarError('');
     setCalendarNotice('');
     try {
+      const preflight = value
+        ? await validateBeforeApply('google_calendar', { clientId: googleClientIds.calendar })
+        : null;
       if (!await requestSettingsChangeApproval()) return;
       const result = await eventApi.updateGoogleCalendarSettings(value);
       if (!result.available) throw new Error('The setting could not be confirmed. Google Calendar synchronization remains disabled.');
@@ -822,7 +948,7 @@ export default function SettingsSection() {
       const notice = value
         ? 'Google Calendar is enabled. Existing Admin authorization and event synchronization remain available.'
         : 'Google Calendar is disabled. Existing authorization, tokens, and Calendar events were preserved.';
-      setCalendarNotice(`${notice} ${savedIntegrationSummary(health)}`);
+      setCalendarNotice(`${notice} ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${savedIntegrationSummary(health)}`);
     } catch (caught) {
       setCalendarError(caught instanceof Error ? caught.message : 'The Google Calendar setting could not be saved.');
       await loadCalendar();
@@ -836,6 +962,9 @@ export default function SettingsSection() {
     setDriveError('');
     setDriveNotice('');
     try {
+      const preflight = value
+        ? await validateBeforeApply('google_drive', { clientId: googleClientIds.drive })
+        : null;
       if (!await requestSettingsChangeApproval()) return;
       const status = await eventApi.updateGoogleDriveSettings(value);
       setDriveConfigured(status.configured);
@@ -848,7 +977,7 @@ export default function SettingsSection() {
       const notice = value
         ? 'Google Drive uploads are enabled. Reports remain private in the authorizing Admin’s Drive.'
         : 'Google Drive uploads are disabled. Existing Drive authorization and Calendar settings are unchanged.';
-      setDriveNotice(`${notice} ${savedIntegrationSummary(health)}`);
+      setDriveNotice(`${notice} ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${savedIntegrationSummary(health)}`);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : 'Google Drive settings could not be saved.';
       await loadGoogleDrive();
@@ -887,6 +1016,11 @@ export default function SettingsSection() {
     setPushError('');
     setPushNotice('');
     try {
+      let preflight: IntegrationDraftValidationResult | null = null;
+      if (value) {
+        const config = parseFirebaseWebConfig(firebaseWebConfigInput);
+        preflight = await validateBeforeApply('firebase_messaging', { firebaseWebConfig: config });
+      }
       if (!await requestSettingsChangeApproval()) return;
       const result = await eventApi.updatePushNotificationSettings(value);
       if (!result.available) throw new Error('The setting could not be confirmed. Push notifications remain disabled.');
@@ -898,11 +1032,12 @@ export default function SettingsSection() {
         : value
           ? 'The announcement push-delivery setting is enabled. Actual Firebase delivery is confirmed when an announcement reports successful sends.'
           : 'Push notifications have been disabled for announcements.';
+      const preflightNotice = preflight ? ` ${preApplyValidationNotice(preflight)}` : '';
       if (reset) {
         const health = await validateSavedIntegrations(['firebase_messaging']);
-        setPushNotice(`${notice} ${savedIntegrationSummary(health)}`);
+        setPushNotice(`${notice}${preflightNotice} ${savedIntegrationSummary(health)}`);
       } else {
-        setPushNotice(notice);
+        setPushNotice(`${notice}${preflightNotice}`);
       }
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : 'The push notification setting could not be saved.';
@@ -926,6 +1061,7 @@ export default function SettingsSection() {
     setFirebaseWebConfigErrorMessage('');
     setFirebaseWebConfigNotice('');
     try {
+      const preflight = await validateBeforeApply('firebase_messaging', { firebaseWebConfig: config });
       if (!await requestSettingsChangeApproval()) return;
       const result = await eventApi.saveFirebaseWebConfig(config);
       if (!result.available || !result.firebaseWebConfigAvailable || !result.firebaseWebConfigConfigured) {
@@ -934,7 +1070,7 @@ export default function SettingsSection() {
       setFirebaseWebConfigInput(serializeFirebaseWebConfig(result.firebaseWebConfig || config));
       setFirebaseWebConfigConfigured(true);
       const statuses = await validateSavedIntegrations(['firebase_messaging']);
-      setFirebaseWebConfigNotice(`Firebase web configuration saved. ${savedIntegrationSummary(statuses)}`);
+      setFirebaseWebConfigNotice(`Firebase web configuration saved. ${preApplyValidationNotice(preflight)} ${savedIntegrationSummary(statuses)}`);
     } catch (caught) {
       setFirebaseWebConfigErrorMessage(caught instanceof Error ? caught.message : 'Firebase web configuration could not be saved.');
     } finally {
@@ -947,6 +1083,7 @@ export default function SettingsSection() {
     setFirebaseWebConfigErrorMessage('');
     setFirebaseWebConfigNotice('');
     try {
+      const preflight = await validateBeforeApply('firebase_messaging', { firebaseWebConfig: defaultFirebaseWebConfig });
       if (!await requestSettingsChangeApproval()) return;
       const result = await eventApi.resetFirebaseWebConfig();
       if (!result.available || !result.firebaseWebConfigAvailable || result.firebaseWebConfigConfigured) {
@@ -955,7 +1092,7 @@ export default function SettingsSection() {
       setFirebaseWebConfigInput(serializeFirebaseWebConfig(defaultFirebaseWebConfig));
       setFirebaseWebConfigConfigured(false);
       const statuses = await validateSavedIntegrations(['firebase_messaging']);
-      setFirebaseWebConfigNotice(`Firebase web configuration reset. The frontend environment defaults will be used. ${savedIntegrationSummary(statuses)}`);
+      setFirebaseWebConfigNotice(`Firebase web configuration reset. The frontend environment defaults will be used. ${preApplyValidationNotice(preflight)} ${savedIntegrationSummary(statuses)}`);
     } catch (caught) {
       setFirebaseWebConfigErrorMessage(caught instanceof Error ? caught.message : 'Firebase web configuration could not be reset.');
     } finally {
@@ -968,17 +1105,46 @@ export default function SettingsSection() {
     setCalendarError('');
     setCalendarNotice('');
     try {
+      const preflight = await validateBeforeApply('google_calendar', { clientId: googleClientIds.calendar });
       if (!await requestSettingsChangeApproval()) return;
       const calendarResult = await eventApi.updateGoogleCalendarSettings(true);
       if (!calendarResult.available) throw new Error('Google Calendar could not be restored to its default enabled state.');
       await loadCalendar();
       const health = await validateSavedIntegrations(['google_calendar']);
-      setCalendarNotice(`Google Calendar was reset to its default enabled state. Its OAuth credentials and Admin authorization were preserved. ${savedIntegrationSummary(health)}`);
+      setCalendarNotice(`Google Calendar was reset to its default enabled state. Its OAuth credentials and Admin authorization were preserved. ${preApplyValidationNotice(preflight)} ${savedIntegrationSummary(health)}`);
     } catch (caught) {
       setCalendarError(caught instanceof Error ? caught.message : 'Google Calendar could not be reset.');
       await loadCalendar();
     } finally {
       setCalendarSaving(false);
+    }
+  };
+
+  const validateRecaptchaDraft = async () => {
+    setRecaptchaError('');
+    try {
+      await runDraftValidation('recaptcha', { siteKey: recaptchaSiteKey });
+    } catch (caught) {
+      setRecaptchaError(caught instanceof Error ? caught.message : 'reCAPTCHA site key could not be validated.');
+    }
+  };
+
+  const validateTileProviderDraft = async () => {
+    setMapPickerError('');
+    try {
+      await runDraftValidation('map_tiles', { tileProviderApiKey });
+    } catch (caught) {
+      setMapPickerError(caught instanceof Error ? caught.message : 'Tile provider API key could not be validated.');
+    }
+  };
+
+  const validateFirebaseDraft = async (configText = firebaseWebConfigInput) => {
+    setFirebaseWebConfigErrorMessage('');
+    try {
+      const config = parseFirebaseWebConfig(configText);
+      await runDraftValidation('firebase_messaging', { firebaseWebConfig: config });
+    } catch (caught) {
+      setFirebaseWebConfigErrorMessage(caught instanceof Error ? caught.message : 'Firebase web configuration could not be validated.');
     }
   };
 
@@ -1190,11 +1356,14 @@ export default function SettingsSection() {
         saving={googleClientIdSaving !== null}
         error={googleClientIdErrors.signin}
         notice={googleClientIdNotices.signin}
+        validation={draftValidationFor('google_oauth', { clientId: googleClientIds.signin })}
+        validating={draftValidationInProgress === draftValidationKey('google_oauth', { clientId: googleClientIds.signin })}
         onChange={value => {
           setGoogleClientIds(previous => ({ ...previous, signin: value }));
           setGoogleClientIdErrors(previous => ({ ...previous, signin: '' }));
           setGoogleClientIdNotices(previous => ({ ...previous, signin: '' }));
         }}
+        onValidate={() => void validateGoogleClientId('signin')}
         onSave={() => void saveGoogleClientId('signin')}
         onReset={() => void saveGoogleClientId('signin', true)}
         onRetry={() => void loadGoogleClientId('signin')}
@@ -1221,11 +1390,14 @@ export default function SettingsSection() {
         saving={googleClientIdSaving !== null}
         error={googleClientIdErrors.calendar}
         notice={googleClientIdNotices.calendar}
+        validation={draftValidationFor('google_calendar', { clientId: googleClientIds.calendar })}
+        validating={draftValidationInProgress === draftValidationKey('google_calendar', { clientId: googleClientIds.calendar })}
         onChange={value => {
           setGoogleClientIds(previous => ({ ...previous, calendar: value }));
           setGoogleClientIdErrors(previous => ({ ...previous, calendar: '' }));
           setGoogleClientIdNotices(previous => ({ ...previous, calendar: '' }));
         }}
+        onValidate={() => void validateGoogleClientId('calendar')}
         onSave={() => void saveGoogleClientId('calendar')}
         onReset={() => void saveGoogleClientId('calendar', true)}
         onRetry={() => void loadGoogleClientId('calendar')}
@@ -1275,11 +1447,14 @@ export default function SettingsSection() {
         saving={googleClientIdSaving !== null}
         error={googleClientIdErrors.drive}
         notice={googleClientIdNotices.drive}
+        validation={draftValidationFor('google_drive', { clientId: googleClientIds.drive })}
+        validating={draftValidationInProgress === draftValidationKey('google_drive', { clientId: googleClientIds.drive })}
         onChange={value => {
           setGoogleClientIds(previous => ({ ...previous, drive: value }));
           setGoogleClientIdErrors(previous => ({ ...previous, drive: '' }));
           setGoogleClientIdNotices(previous => ({ ...previous, drive: '' }));
         }}
+        onValidate={() => void validateGoogleClientId('drive')}
         onSave={() => void saveGoogleClientId('drive')}
         onReset={() => void saveGoogleClientId('drive', true)}
         onRetry={() => void loadGoogleClientId('drive')}
@@ -1345,6 +1520,14 @@ export default function SettingsSection() {
           />
           <button
             type="button"
+            className="rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
+            onClick={() => void validateRecaptchaDraft()}
+            disabled={recaptchaSaving || draftValidationInProgress !== null}
+          >
+            {draftValidationInProgress === draftValidationKey('recaptcha', { siteKey: recaptchaSiteKey }) ? 'Validating…' : 'Validate site key'}
+          </button>
+          <button
+            type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
             onClick={() => void saveRecaptcha(recaptchaEnabled, recaptchaSiteKey)}
             disabled={recaptchaSaving}
@@ -1352,6 +1535,12 @@ export default function SettingsSection() {
             Save site key
           </button>
         </div>
+        {draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey }) && <p
+          role="status"
+          className={`mt-3 rounded-lg border p-3 text-xs leading-5 ${settingsNoticeClass(draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.status, draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.message)}`}
+        >
+          Validation: {draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.status.replaceAll('_', ' ')} — {draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.message}
+        </p>}
         <p className="mt-2 text-xs leading-5 text-[#64748B]">The field is masked. Reset removes the Admin override and restores the frontend environment default. The matching backend secret is never returned to the browser or editable in Settings.</p>
         <button
           type="button"
@@ -1390,6 +1579,14 @@ export default function SettingsSection() {
           />
           <button
             type="button"
+            className="rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
+            onClick={() => void validateTileProviderDraft()}
+            disabled={mapPickerSaving || draftValidationInProgress !== null}
+          >
+            {draftValidationInProgress === draftValidationKey('map_tiles', { tileProviderApiKey }) ? 'Validating…' : 'Validate tile provider key'}
+          </button>
+          <button
+            type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
             onClick={() => void saveTileProviderApiKey()}
             disabled={mapPickerSaving || !tileProviderApiKey.trim()}
@@ -1397,6 +1594,12 @@ export default function SettingsSection() {
             Save tile provider key
           </button>
         </div>
+        {draftValidationFor('map_tiles', { tileProviderApiKey }) && <p
+          role="status"
+          className={`mt-3 rounded-lg border p-3 text-xs leading-5 ${settingsNoticeClass(draftValidationFor('map_tiles', { tileProviderApiKey })?.status, draftValidationFor('map_tiles', { tileProviderApiKey })?.message)}`}
+        >
+          Validation: {draftValidationFor('map_tiles', { tileProviderApiKey })?.status.replaceAll('_', ' ')} — {draftValidationFor('map_tiles', { tileProviderApiKey })?.message}
+        </p>}
         <p className="mt-2 text-xs leading-5 text-[#64748B]">The current OpenStreetMap tiles need no API key. Any key entered is encrypted on the server and is not sent to OpenStreetMap.</p>
         {tileProviderKeyConfigured && <p className="mt-2 text-xs font-semibold text-emerald-700">A tile provider API key is saved.</p>}
         {tileProviderKeyConfigured && <button
@@ -1449,6 +1652,14 @@ export default function SettingsSection() {
         <div className="mt-3 flex flex-wrap gap-2">
           <button
             type="button"
+            className="rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
+            onClick={() => void validateFirebaseDraft()}
+            disabled={firebaseWebConfigSaving || draftValidationInProgress !== null}
+          >
+            {draftValidationInProgress === firebaseDraftValidationKey ? 'Validating…' : 'Validate Firebase configuration'}
+          </button>
+          <button
+            type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
             onClick={() => void saveFirebaseWebConfig()}
             disabled={firebaseWebConfigSaving}
@@ -1464,6 +1675,12 @@ export default function SettingsSection() {
             Reset Firebase web configuration to default
           </button>
         </div>
+        {firebaseDraftValidation && <p
+          role="status"
+          className={`mt-3 rounded-lg border p-3 text-xs leading-5 ${settingsNoticeClass(firebaseDraftValidation.status, firebaseDraftValidation.message)}`}
+        >
+          Validation: {firebaseDraftValidation.status.replaceAll('_', ' ')} — {firebaseDraftValidation.message}
+        </p>}
         {firebaseWebConfigConfigured
           ? <p className="mt-2 text-xs font-semibold text-emerald-700">Firebase web configuration is saved in Admin Settings.</p>
           : firebaseWebConfigReady

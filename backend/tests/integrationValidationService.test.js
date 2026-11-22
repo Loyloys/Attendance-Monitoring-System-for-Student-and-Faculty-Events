@@ -46,6 +46,7 @@ const {
   invalidateIntegrationStatus,
   recordIntegrationValidation,
   validateAllIntegrations,
+  validateIntegrationDraft,
   validateIntegration,
 } = await import('../src/services/integrationValidationService.js');
 const { SystemSetting, User } = await import('../src/models/index.js');
@@ -53,6 +54,7 @@ const { encryptSecret } = await import('../src/utils/secretBox.js');
 const {
   FIREBASE_WEB_CONFIG_SETTING,
   GOOGLE_OAUTH_SETTING,
+  RECAPTCHA_SETTING,
   RECAPTCHA_SITE_KEY_SETTING,
 } = await import('../src/services/systemSettingsService.js');
 const {
@@ -257,6 +259,71 @@ test('Google OAuth reports configured keys as pending until an actual ID token i
   const unchangedStatus = await validateIntegration('google_oauth');
   assert.equal(unchangedStatus.status, 'PENDING');
   assert.equal(unchangedStatus.configured, true);
+});
+
+test('draft validation rejects malformed values and reports untestable provider flows as pending without saving', async () => {
+  SystemSetting.findById = (id) => ({
+    lean: async () => id === GOOGLE_OAUTH_SETTING ? { value: true } : null,
+  });
+  SystemSetting.findByIdAndUpdate = () => {
+    throw new Error('Draft validation must not persist settings.');
+  };
+  const invalidGoogle = await validateIntegrationDraft('google_oauth', {
+    clientId: 'not-a-google-client-id',
+  });
+  assert.equal(invalidGoogle.status, 'INVALID');
+
+  const pendingGoogle = await validateIntegrationDraft('google_oauth', {
+    clientId: '1111111111-draft.apps.googleusercontent.com',
+  });
+  assert.equal(pendingGoogle.status, 'PENDING');
+  assert.match(pendingGoogle.message, /real sign-in flow/);
+
+  const pendingTiles = await validateIntegrationDraft('map_tiles', {
+    tileProviderApiKey: 'must-not-be-returned',
+  });
+  assert.equal(pendingTiles.status, 'PENDING');
+  assert.doesNotMatch(JSON.stringify([invalidGoogle, pendingGoogle, pendingTiles]), /must-not-be-returned/);
+});
+
+test('Firebase draft validation checks project pairing and can verify the draft without persisting it', async () => {
+  const mismatch = await validateIntegrationDraft('firebase_messaging', {
+    firebaseWebConfig: { ...firebaseWebConfig, projectId: 'different-project' },
+  });
+  assert.equal(mismatch.status, 'INVALID');
+  assert.match(mismatch.message, /project IDs do not match/);
+
+  __setIntegrationValidationProviderFactoriesForTests({
+    firebaseAuthFactory: () => ({
+      getClient: async () => ({ getAccessToken: async () => 'firebase-access-token' }),
+    }),
+  });
+  globalThis.fetch = async (url, options) => {
+    assert.match(String(url), /fcm\.googleapis\.com/);
+    assert.equal(JSON.parse(options.body).validate_only, true);
+    return { ok: true, status: 200 };
+  };
+  const valid = await validateIntegrationDraft('firebase_messaging', {
+    firebaseWebConfig,
+  });
+  assert.equal(valid.status, 'VALID');
+  assert.doesNotMatch(JSON.stringify(valid), /firebase-access-token|private_key|AIzaSyTest/);
+});
+
+test('reCAPTCHA draft validation reports pending until a real challenge verifies the new key', async () => {
+  SystemSetting.findById = (id) => ({
+    lean: async () => {
+      if (id === RECAPTCHA_SETTING) return { value: false };
+      if (id === RECAPTCHA_SITE_KEY_SETTING) return { value: 'saved-site-key' };
+      return null;
+    },
+  });
+  SystemSetting.findByIdAndUpdate = () => {
+    throw new Error('Draft validation must not persist settings.');
+  };
+  const result = await validateIntegrationDraft('recaptcha', { siteKey: 'draft-site-key' });
+  assert.equal(result.status, 'PENDING');
+  assert.match(result.message, /real user-submitted CAPTCHA token/);
 });
 
 test('real Google OAuth and reCAPTCHA verification remain VALID after health rechecks', async () => {

@@ -26,6 +26,7 @@ router.use('/admin/settings', requireAdminSettingsAccess);
 router.get('/admin/settings/integrations/', asyncRoute(controller.integrationStatuses));
 router.get('/admin/settings/integrations/:provider/', asyncRoute(controller.integrationStatus));
 router.post('/admin/settings/integrations/:provider/validate/', integrationValidationLimiter, asyncRoute(controller.validateIntegrationController));
+router.post('/admin/settings/integrations/:provider/validate-draft/', integrationValidationLimiter, asyncRoute(controller.validateIntegrationDraftController));
 router.post('/admin/settings/integrations/validate-all/', integrationValidationLimiter, asyncRoute(controller.validateAllIntegrationsController));
 router.get('/admin/state/', asyncRoute(controller.state));
 router.get('/admin/audit-log/', asyncRoute(controller.auditLog));
