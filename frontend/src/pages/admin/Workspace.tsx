@@ -32,7 +32,7 @@ import MapVenuePicker, { type Coordinate } from '../../components/admin/MapVenue
 import UseMyLocation from '../../components/admin/UseMyLocation';
 import AdminAnnouncementsSection from './AnnouncementsSection';
 import SettingsSection from './SettingsSection';
-import { DEPARTMENTS } from '../../utils/departments';
+import { DEPARTMENTS, normalizeDepartment } from '../../utils/departments';
 
 export type AdminSection = 'dashboard' | 'signups' | 'users' | 'events' | 'archive' | 'attendance' | 'reports' | 'feedback' | 'announcements' | 'settings';
 
@@ -73,8 +73,6 @@ type EventForm = {
   registrationDeadline: string;
   /** Whether this event counts toward a person's attendance percentage. */
   requiredForAttendance: boolean;
-  /** GST006: required in-zone minutes. Empty string means "not configured". */
-  requiredAttendanceMinutes: string;
   /** GST004: optional venue geofence. All three must be filled to enable it. */
   venueLatitude?: number;
   venueLongitude?: number;
@@ -93,10 +91,7 @@ const emptyEventForm: EventForm = {
   // default made every admin-created event demand registration.
   registrationRequired: false,
   registrationDeadline: '',
-  // The percentage box keeps its historical default: an administrator who has
-  // not thought about it should keep counting the event as before.
-  requiredForAttendance: true,
-  requiredAttendanceMinutes: '',
+  requiredForAttendance: false,
   geofenceType: 'circle',
   geofencePolygon: [],
   requiresFreshVenueLocation: false,
@@ -156,7 +151,7 @@ function UserEditor({ form, editingId, setForm, onSubmit, onClose, error }: { fo
     <label><span className={labelClass}>Full name</span><input className={inputClass} value={form.name} onChange={event => set('name', event.target.value)} required /></label>
     <label><span className={labelClass}>Account ID</span><input className={inputClass} value={form.id || ''} onChange={event => set('id', event.target.value)} placeholder="STU011 / EMP004 / ADM004" required readOnly={Boolean(editingId)} /></label>
     <label><span className={labelClass}>Username</span><input className={inputClass} value={form.username} onChange={event => set('username', event.target.value)} required /></label>
-    <label><span className={labelClass}>Email</span><input type="email" className={inputClass} value={form.email} onChange={event => set('email', event.target.value)} pattern={editingId ? '[^@]+@(gmail\\.com|student\\.buksu\\.edu\\.ph)' : undefined} title={editingId ? 'Use a @gmail.com or @student.buksu.edu.ph email address.' : undefined} required /></label>
+    <label><span className={labelClass}>Email</span><input type="email" className={inputClass} value={form.email} onChange={event => set('email', event.target.value)} maxLength={254} required /></label>
     <label><span className={labelClass}>Contact details</span><input className={inputClass} value={form.contact} onChange={event => set('contact', editingId ? event.target.value.replace(/[^0-9]/g, '') : event.target.value)} inputMode={editingId ? 'numeric' : undefined} pattern={editingId ? '[0-9]+' : undefined} title={editingId ? 'Enter numbers only.' : undefined} placeholder={editingId ? 'Phone number' : 'Phone or email'} required /></label>
     <label><span className={labelClass}>Department / course</span><select className={inputClass} value={form.department} onChange={event => set('department', event.target.value)} required><option value="" disabled>Select department or program</option>{form.department && !DEPARTMENTS.includes(form.department) && <option value={form.department}>{form.department}</option>}{DEPARTMENTS.map(option => <option key={option} value={option}>{option}</option>)}</select></label>
     <label><span className={labelClass}>Role</span><select className={inputClass} value={form.role} onChange={event => set('role', event.target.value)}><option>Student</option><option>Faculty</option><option>Admin</option></select></label>
@@ -251,9 +246,6 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
       venueRadiusMeters: hasCoords ? venue.radiusMeters! : current.venueRadiusMeters,
       geofenceType: hasCoords ? 'circle' : current.geofenceType,
       geofencePolygon: hasCoords ? [] : current.geofencePolygon,
-      requiredAttendanceMinutes: venue.default_required_attendance_minutes === null
-        ? current.requiredAttendanceMinutes
-        : String(venue.default_required_attendance_minutes),
     }));
   };
   return <Modal title="Schedule event" description="Set event details, attendance method, and automatic late cut-off." onClose={onClose}><form onSubmit={event => { event.preventDefault(); if (!saving) onSubmit(); }} className="grid gap-4 sm:grid-cols-2">
@@ -283,7 +275,7 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
     <label><span className={labelClass}>Event status</span><select className={inputClass} value={form.status} onChange={event => set('status', event.target.value as EventForm['status'])}><option>Approved</option><option>Ongoing</option><option>Completed</option><option>Cancelled</option></select></label>
     <label><span className={labelClass}>Attendance method</span><select className={inputClass} value={form.method} onChange={event => set('method', event.target.value as EventForm['method'])}><option>QR Code</option></select></label>
     <label><span className={labelClass}>Audience</span><select className={inputClass} value={form.audience} onChange={event => set('audience', event.target.value as EventAudience)}><option>All</option><option>Student</option><option>Faculty</option>{DEPARTMENTS.map(department => <option key={department}>{department}</option>)}</select></label>
-    <label><span className={labelClass}>Department / group</span><input className={inputClass} value={form.department} onChange={event => set('department', event.target.value)} required /></label>
+    <label><span className={labelClass}>Department / group</span><input className={`${inputClass} cursor-not-allowed bg-slate-100 text-slate-500`} value={form.department} readOnly required /></label>
     {/*
       TWO SEPARATE QUESTIONS, TWO SEPARATE CHECKBOXES.
 
@@ -311,16 +303,6 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
       if (!isEditing && selectedDeadline && selectedDeadline < isoToEventDateTimeInput(new Date().toISOString())) return;
       set('registrationDeadline', selectedDeadline);
     }} /></label>}
-    <label className="flex items-start gap-3 rounded-xl border border-[#E2E3DF] bg-[#FAF9F5] px-3 py-2.5 text-sm text-[#334155]">
-      <input type="checkbox" checked={form.requiredForAttendance} onChange={event => set('requiredForAttendance', event.target.checked)} />
-      <span>
-        <span className="block font-semibold">Counts toward the attendance percentage</span>
-        <span className="block text-xs text-[#64748B]">Only affects per-person percentages in Attendance Reports. It does not require registration or change check-in eligibility.</span>
-      </span>
-    </label>
-    {/* GST006: required in-zone minutes. Left blank the event stays unconfigured, which
-        is exactly how every existing event behaves - no value is invented for them. */}
-    <label><span className={labelClass}>Required Attendance Duration (minutes)</span><input type="number" min="1" max="1440" step="1" className={inputClass} value={form.requiredAttendanceMinutes} onChange={event => set('requiredAttendanceMinutes', event.target.value)} placeholder="Leave blank to disable tracking" />{form.requiredAttendanceMinutes && <span className="mt-1 block text-xs text-[#64748B]">Requires a valid venue boundary and server-side attendance tracking to be enabled.</span>}</label>
     {/* GST004: geofence. All three fields must be supplied together, or the check-in zone stays off. */}
     <VenuePicker
       venues={venues}
@@ -472,7 +454,7 @@ function UsersSection({ users }: { users: AdminUserAccount[] }) {
     if (participationFilter === 'NoRegistrations' && registered) return false;
     return `${user.name} ${user.id} ${user.email} ${user.department}`.toLowerCase().includes(query.toLowerCase());
   });
-  const openEdit = (user: AdminUserAccount) => { setEditing(user); setForm({ id: user.id, name: user.name, username: user.username, email: user.email, contact: user.contact, role: user.role, department: user.department, password: '' }); setError(''); };
+  const openEdit = (user: AdminUserAccount) => { setEditing(user); setForm({ id: user.id, name: user.name, username: user.username, email: user.email, contact: user.contact, role: user.role, department: normalizeDepartment(user.department), password: '' }); setError(''); };
   const save = async () => {
     try {
       if (editing) await updateUser(editing.id, { name: form.name, username: form.username, email: form.email, contact: form.contact, role: form.role, department: form.department });
@@ -540,7 +522,7 @@ function UsersSection({ users }: { users: AdminUserAccount[] }) {
                 </td>
                 <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Email</span><span className="min-w-0 break-all text-xs text-[#10203B]/70">{user.email || user.contact || '-'}</span></td>
                 <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Role</span><StatusBadge status="info">{user.role}</StatusBadge></td>
-                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Department / course</span><span className="break-words text-[#10203B]/75">{user.department || '-'}</span></td>
+                <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Department / course</span><span className="break-words text-[#10203B]/75">{normalizeDepartment(user.department) || '-'}</span></td>
                 <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Registered on</span><span className="text-xs text-[#64748B]">{new Date(user.createdAt).toLocaleDateString()}</span></td>
                 <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Account status</span><StatusBadge status={user.status === 'Active' ? 'success' : user.status === 'Archived' ? 'info' : 'error'}>{user.status}</StatusBadge></td>
                 <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Event registration</span><button type="button" onClick={() => setDetailAccountId(user.id)} className="min-h-11 min-w-0 break-words text-left text-xs font-semibold text-[#C2410C] underline-offset-4 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F97316]">{eventParticipationLabel(user)}</button></td>
@@ -885,7 +867,7 @@ function EventsSection() {
       // the `datetime-local` shape the input expects.
       registrationRequired: event.registrationRequired,
       registrationDeadline: event.registrationDeadline ? isoToEventDateTimeInput(event.registrationDeadline) : '',
-      requiredForAttendance: event.requiredForAttendance, requiredAttendanceMinutes: event.requiredAttendanceMinutes === null || event.requiredAttendanceMinutes === undefined ? '' : String(event.requiredAttendanceMinutes),
+      requiredForAttendance: false,
       // The venue geofence MUST be repopulated when editing a saved event.
       //
       // These three were omitted, so opening a geofenced event rendered the
@@ -943,7 +925,6 @@ function EventsSection() {
     setAddingVenue(true);
     setVenueError('');
     try {
-      const minutes = form.requiredAttendanceMinutes.trim();
       const saved = await eventApi.createSavedVenue({
         name,
         // Carried over so the "approximate coordinates" wording survives the
@@ -952,7 +933,7 @@ function EventsSection() {
         latitude: latitude ?? null,
         longitude: longitude ?? null,
         radiusMeters: radius ?? null,
-        defaultRequiredAttendanceMinutes: minutes === '' ? null : Number(minutes),
+        defaultRequiredAttendanceMinutes: null,
       });
       setVenues(current => [...current.filter(venue => venue.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name)));
       setVenueSelectedId(saved.id);
@@ -1008,11 +989,9 @@ function EventsSection() {
     // rather than an invalid one.
     registrationRequired: value.registrationRequired,
     registrationDeadline: eventDateTimeInputToIso(value.registrationDeadline),
-    requiredForAttendance: value.requiredForAttendance,
-    // GST006: an empty box means "not configured" and is sent as null, which is
-    // how an existing event stays unconfigured. A value is validated by the
-    // server against the event length.
-    requiredAttendanceMinutes: value.requiredAttendanceMinutes === '' ? null : Number(value.requiredAttendanceMinutes),
+    requiredForAttendance: false,
+    // Duration-based attendance qualification is disabled from this form.
+    requiredAttendanceMinutes: null,
     // GST004: sent only when all three are set, so the server sees either a
     // complete fence or an explicit clear, never a half-configured one.
     venueLatitude: value.venueLatitude,

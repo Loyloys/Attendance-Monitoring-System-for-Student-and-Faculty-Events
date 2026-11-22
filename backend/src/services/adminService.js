@@ -21,7 +21,7 @@ import { stableCaseInsensitive } from '../utils/identifiers.js';
 import { sendPasswordSetupLink, resendPasswordSetup } from './emailSignupService.js';
 import { createDjangoPassword } from '../utils/passwords.js';
 import { effectiveEventStatus } from '../utils/events.js';
-import { accountIdForVerifiedInstitutionalEmail, DEPARTMENTS, pendingRoleForEmail } from '../utils/domain.js';
+import { accountIdForVerifiedInstitutionalEmail, DEPARTMENTS, normalizeDepartment, pendingRoleForEmail } from '../utils/domain.js';
 import { serializeAdminEvents } from './eventService.js';
 import { serializeAdminAttendance, serializeAdminUser, serializeEventFeedback } from './adminSerializer.js';
 import { finalizeExpiredSessions } from './attendanceSessionService.js';
@@ -183,7 +183,7 @@ export async function createAdminUser(data, actor) {
   const name = String(data.name || '').trim();
   const email = String(data.email || '').trim().toLowerCase();
   const contact = String(data.contact || '').trim();
-  const department = String(data.department || '').trim();
+  const department = normalizeDepartment(data.department);
   const role = roleMap[data.role];
   const password = String(data.passwordHash || data.password || '');
   if (!accountId || !username || !name || !email || !contact || !department || !role || !password) {
@@ -249,10 +249,10 @@ export async function updateAdminUser(accountId, data, actor) {
   const nextEmail = String(data.email || user.email).trim().toLowerCase();
   const nextName = String(data.name || profile.displayName).trim();
   const nextContact = String(data.contact ?? profile.phone).trim();
-  const nextDepartment = String(data.department || profile.department).trim();
+  const nextDepartment = normalizeDepartment(data.department || profile.department);
   if (!nextAccountId || !nextUsername || !nextName || !nextDepartment) throw new ValidationError('Account ID, username, name, and department are required.');
-  if (!/^[^\s@]+@(?:gmail\.com|student\.buksu\.edu\.ph)$/i.test(nextEmail)) {
-    throw new ValidationError({ email: 'Use a @gmail.com or @student.buksu.edu.ph email address.' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+    throw new ValidationError({ email: 'Enter a valid email address.' });
   }
   if (!/^[0-9]+$/.test(nextContact)) {
     throw new ValidationError({ contact: 'Enter a phone number using numbers only.' });

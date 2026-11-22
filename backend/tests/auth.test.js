@@ -11,6 +11,19 @@ before(setup);
 after(teardown);
 beforeEach(reset);
 
+function setRecaptchaEnvironment(values) {
+  const previous = Object.fromEntries(
+    Object.keys(values).map((name) => [name, process.env[name]]),
+  );
+  for (const [name, value] of Object.entries(values)) process.env[name] = value;
+  return () => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+}
+
 test('rejects non-object and non-string login payloads', async () => {
   const client = agent();
   const csrf = await csrfToken(client);
@@ -72,13 +85,16 @@ test('exposes the reCAPTCHA enforcement setting to the anonymous login page', as
   assert.equal(response.body.siteKey, 'public-site-key');
 });
 
-test('requires and verifies a reCAPTCHA token when the persisted setting is enabled', async () => {
+test('requires a checkbox token and verifies it with the single configured backend secret', async () => {
   await createUser({ username: 'CAPTCHA_ON', role: 'student' });
   await getModels().SystemSetting.create({ _id: 'recaptcha_enabled', value: true });
-  const previousSecret = process.env.RECAPTCHA_SECRET_KEY;
+  const restoreEnvironment = setRecaptchaEnvironment({ RECAPTCHA_SECRET_KEY: 'test-single-recaptcha-secret' });
   const previousFetch = globalThis.fetch;
-  process.env.RECAPTCHA_SECRET_KEY = 'test-recaptcha-secret';
-  globalThis.fetch = async () => ({ ok: true, json: async () => ({ success: true }) });
+  const verifiedSecrets = [];
+  globalThis.fetch = async (_url, options) => {
+    verifiedSecrets.push(new URLSearchParams(options.body).get('secret'));
+    return { ok: true, json: async () => ({ success: true }) };
+  };
   try {
     const missing = await send(agent(), 'post', '/api/auth/login/', {
       identifier: 'CAPTCHA_ON',
@@ -93,10 +109,10 @@ test('requires and verifies a reCAPTCHA token when the persisted setting is enab
       recaptchaToken: 'test-token',
     });
     assert.equal(valid.status, 200, JSON.stringify(valid.body));
+    assert.deepEqual(verifiedSecrets, ['test-single-recaptcha-secret']);
   } finally {
     globalThis.fetch = previousFetch;
-    if (previousSecret === undefined) delete process.env.RECAPTCHA_SECRET_KEY;
-    else process.env.RECAPTCHA_SECRET_KEY = previousSecret;
+    restoreEnvironment();
   }
 });
 

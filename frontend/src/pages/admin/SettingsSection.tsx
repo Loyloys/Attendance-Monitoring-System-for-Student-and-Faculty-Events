@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { eventApi, type FirebaseWebConfig, type GoogleClientIdProvider, type IntegrationProvider, type IntegrationStatus } from '../../data/eventApi';
+import {
+  eventApi,
+  type FirebaseWebConfig,
+  type GoogleClientIdProvider,
+  type IntegrationProvider,
+  type IntegrationStatus,
+} from '../../data/eventApi';
 import { parseFirebaseWebConfig, serializeFirebaseWebConfig } from '../../data/firebaseWebConfig';
 
 const defaultFirebaseWebConfig: FirebaseWebConfig = {
@@ -26,7 +32,6 @@ const googleClientIdLabels: Record<GoogleClientIdProvider, string> = {
   drive: 'Google Drive',
   calendar: 'Google Calendar',
 };
-
 function googleClientIdRequestError(error: unknown, fallback: string) {
   const message = error instanceof Error ? error.message : fallback;
   return /not found|404/i.test(message)
@@ -720,29 +725,30 @@ export default function SettingsSection() {
     }
   };
 
-  const saveRecaptcha = async (value: boolean, siteKey = recaptchaSiteKey, reset = false) => {
+  const saveRecaptcha = async (enabled: boolean, siteKey = recaptchaSiteKey, reset = false) => {
     setRecaptchaSaving(true);
     setRecaptchaError('');
     setRecaptchaNotice('');
     try {
       if (!await requestSettingsChangeApproval()) return;
-      const result = await eventApi.updateRecaptchaSettings(value, siteKey);
+      const wasEnabled = recaptchaEnabled;
+      const result = await eventApi.updateRecaptchaSettings(enabled, siteKey);
       if (!result.available) throw new Error('The setting could not be confirmed. reCAPTCHA remains disabled.');
       setRecaptchaEnabled(result.enabled);
       const status = await eventApi.recaptchaSettings();
       if (!status.available) throw new Error('The saved reCAPTCHA setting could not be confirmed.');
       const effectiveSiteKey = reset
         ? status.siteKey?.trim() || import.meta.env.VITE_RECAPTCHA_SITE_KEY || ''
-        : siteKey.trim();
+        : status.siteKey?.trim() || siteKey.trim();
       setRecaptchaSiteKey(effectiveSiteKey);
       setRecaptchaConfigured(status.configured && Boolean(effectiveSiteKey));
       const statuses = await validateSavedIntegrations(['recaptcha']);
       const healthSummary = savedIntegrationSummary(statuses);
       if (reset) {
         setRecaptchaNotice(`reCAPTCHA was reset to defaults. Login verification is disabled and the site key falls back to frontend configuration. ${healthSummary}`);
-      } else if (value !== recaptchaEnabled) {
-        setRecaptchaNotice(value
-          ? `reCAPTCHA is now required on password login. Users must complete the checkbox before signing in. ${healthSummary}`
+      } else if (enabled !== wasEnabled) {
+        setRecaptchaNotice(enabled
+          ? `reCAPTCHA is now required on password login. Users must complete a configured checkbox before signing in. ${healthSummary}`
           : `reCAPTCHA is no longer required on password login. ${healthSummary}`);
       } else {
         setRecaptchaNotice(`reCAPTCHA site key saved. ${healthSummary}`);
@@ -1316,7 +1322,7 @@ export default function SettingsSection() {
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
       <h2 className="font-bold text-[#10203B]">reCAPTCHA on login</h2>
-      <p className="mt-1 text-sm leading-6 text-[#64748B]">When enabled, the reCAPTCHA checkbox is shown and required before password sign-in. When disabled, the checkbox is hidden and verification is skipped.</p>
+      <p className="mt-1 text-sm leading-6 text-[#64748B]">When enabled, users must complete the configured checkbox before password sign-in. The saved Admin site key overrides the frontend environment default. The verification secret remains backend-only and is never shown or accepted here.</p>
       {recaptchaLoading ? <p role="status" className="mt-4 text-sm text-[#64748B]">Loading settings…</p>
         : <label className="mt-5 flex items-center gap-3">
           <input type="checkbox" checked={recaptchaEnabled} disabled={recaptchaSaving || Boolean(recaptchaError) || ((!recaptchaConfigured || !recaptchaSiteKey.trim()) && !recaptchaEnabled)} onChange={event => void saveRecaptcha(event.target.checked)} aria-label="Enable reCAPTCHA on login" />
@@ -1335,20 +1341,21 @@ export default function SettingsSection() {
             autoComplete="new-password"
             spellCheck={false}
             disabled={recaptchaSaving}
+            aria-label="reCAPTCHA site key"
           />
           <button
             type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
-            onClick={() => void saveRecaptcha(recaptchaEnabled)}
+            onClick={() => void saveRecaptcha(recaptchaEnabled, recaptchaSiteKey)}
             disabled={recaptchaSaving}
           >
             Save site key
           </button>
         </div>
-        <p className="mt-2 text-xs leading-5 text-[#64748B]">The public site key is safe to expose to browsers. The matching secret must still be configured on the backend.</p>
+        <p className="mt-2 text-xs leading-5 text-[#64748B]">The field is masked. Reset removes the Admin override and restores the frontend environment default. The matching backend secret is never returned to the browser or editable in Settings.</p>
         <button
           type="button"
-          className="mt-4 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
+          className="mt-3 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
           onClick={() => void saveRecaptcha(false, '', true)}
           disabled={recaptchaSaving || Boolean(recaptchaError)}
         >

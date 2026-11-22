@@ -331,7 +331,7 @@ test('real Google OAuth and reCAPTCHA verification remain VALID after health rec
     });
     assert.equal((await getIntegrationStatus(provider)).status, 'INVALID');
     __resetIntegrationValidationForTests();
-    assert.equal((await validateIntegration(provider)).status, 'PENDING');
+    assert.equal((await validateIntegration(provider)).status, provider === 'recaptcha' ? 'INVALID' : 'PENDING');
   }
 });
 
@@ -538,7 +538,6 @@ test('FCM project not-found errors are safe and the health request cannot delive
 
 test('reCAPTCHA remains pending when only its backend secret is known', async () => {
   SystemSetting.findById = () => ({ lean: async () => null });
-
   const status = await validateIntegration('recaptcha');
 
   assert.equal(status.status, 'PENDING');

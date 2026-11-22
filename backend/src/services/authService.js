@@ -129,7 +129,9 @@ export async function updateProfile(user, data) {
   }
   if (Object.hasOwn(data, 'phone')) {
     if (typeof data.phone !== 'string' || data.phone.trim().length > 40) throw new ValidationError({ phone: 'Phone must not exceed 40 characters.' });
-    updates.profile = { ...updates.profile, phone: data.phone.trim() };
+    const phone = data.phone.trim();
+    if (phone && !/^\d+$/.test(phone)) throw new ValidationError({ phone: 'Phone number must contain numbers only.' });
+    updates.profile = { ...updates.profile, phone };
   }
   if (Object.hasOwn(data, 'email')) {
     if (typeof data.email !== 'string' || data.email.trim().length > 254) throw new ValidationError({ email: 'Enter a valid email address.' });
@@ -139,7 +141,6 @@ export async function updateProfile(user, data) {
     if (duplicate) throw new ValidationError({ email: 'This email address is already in use.' });
     updates.email = email;
   }
-
   const changedFields = [];
   if (Object.hasOwn(updates, 'email')) changedFields.push('email');
   if (updates.profile?.displayName) changedFields.push('name');
@@ -192,18 +193,21 @@ export async function updateProfile(user, data) {
   return { ...updatedUser, profile: updatedProfile, changedFields };
 }
 
-async function verifyRecaptchaToken(token) {
+export async function verifyRecaptchaToken(
+  token,
+  { fetchProvider = globalThis.fetch, recordValidation = recordIntegrationValidation } = {},
+) {
   const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
   if (!secretKey) throw new AppError(503, 'reCAPTCHA is not configured on the server.');
   try {
-    const response = await fetch('https://www.google.com/recaptcha/api/siteverify', {
+    const response = await fetchProvider('https://www.google.com/recaptcha/api/siteverify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: `secret=${encodeURIComponent(secretKey)}&response=${encodeURIComponent(token)}`,
       signal: AbortSignal.timeout(8_000),
     });
     if (!response.ok) {
-      await recordIntegrationValidation('recaptcha', {
+      await recordValidation('recaptcha', {
         status: 'CONNECTION_ERROR',
         configured: true,
         message: 'Google reCAPTCHA could not be reached to verify the login token.',
@@ -215,14 +219,14 @@ async function verifyRecaptchaToken(token) {
     if (!result.success) {
       const errorCodes = Array.isArray(result['error-codes']) ? result['error-codes'] : [];
       if (errorCodes.includes('invalid-input-secret') || errorCodes.includes('bad-request')) {
-        await recordIntegrationValidation('recaptcha', {
+        await recordValidation('recaptcha', {
           status: 'INVALID',
           configured: true,
           message: 'Google rejected the configured reCAPTCHA secret key.',
           troubleshooting: 'Check RECAPTCHA_SECRET_KEY and confirm it belongs to the configured site key.',
         });
       } else if (errorCodes.includes('missing-input-secret')) {
-        await recordIntegrationValidation('recaptcha', {
+        await recordValidation('recaptcha', {
           status: 'NOT_CONFIGURED',
           configured: false,
           message: 'The backend reCAPTCHA secret key is missing.',
@@ -231,7 +235,7 @@ async function verifyRecaptchaToken(token) {
       }
       throw new ValidationError({ detail: 'reCAPTCHA verification failed. Please try again.' });
     }
-    await recordIntegrationValidation('recaptcha', {
+    await recordValidation('recaptcha', {
       status: 'VALID',
       configured: true,
       message: 'Google verified a real user-submitted reCAPTCHA token.',
@@ -239,7 +243,7 @@ async function verifyRecaptchaToken(token) {
     });
   } catch (error) {
     if (error instanceof AppError) throw error;
-    await recordIntegrationValidation('recaptcha', {
+    await recordValidation('recaptcha', {
       status: 'CONNECTION_ERROR',
       configured: true,
       message: 'Google reCAPTCHA could not be reached to verify the login token.',

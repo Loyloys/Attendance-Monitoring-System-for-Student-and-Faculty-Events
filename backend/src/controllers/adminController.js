@@ -22,7 +22,7 @@ import {
 } from '../services/adminService.js';
 
 import { archiveLegacyBrowserState } from '../services/legacyBrowserImportService.js';
-import { googleOAuthStatus, googleSignInClientIdStatus, googleClientIdStatus, setGoogleClientId, resetGoogleClientId, setGoogleOAuthStatus, recaptchaStatus, setRecaptchaStatus, recaptchaIsConfigured, mapPickerStatus, setMapPickerStatus, googleCalendarSettingStatus, setGoogleCalendarSettingStatus, pushNotificationsSettingStatus, setPushNotificationsSettingStatus, firebaseWebConfigStatus, setFirebaseWebConfig, resetFirebaseWebConfig } from '../services/systemSettingsService.js';
+import { googleOAuthStatus, googleSignInClientIdStatus, googleClientIdStatus, setGoogleClientId, resetGoogleClientId, setGoogleOAuthStatus, recaptchaStatus, setRecaptchaStatus, mapPickerStatus, setMapPickerStatus, googleCalendarSettingStatus, setGoogleCalendarSettingStatus, pushNotificationsSettingStatus, setPushNotificationsSettingStatus, firebaseWebConfigStatus, setFirebaseWebConfig, resetFirebaseWebConfig } from '../services/systemSettingsService.js';
 import { googleDriveConnectionStatus, resetGoogleDriveIntegration, saveAttendanceReportToDrive, setGoogleDriveEnabled } from '../services/googleDriveService.js';
 import { pushNotificationConfiguration } from '../services/pushNotificationService.js';
 import { createAnnouncement, listAnnouncements } from '../services/announcementService.js';
@@ -174,6 +174,9 @@ export async function recaptchaSettings(request, response) {
 }
 
 export async function updateRecaptchaSettings(request, response) {
+  if (Object.keys(request.body).some((key) => /secret/i.test(key))) {
+    throw new AppError(400, 'reCAPTCHA secrets can only be configured in the backend environment.');
+  }
   const status = await setRecaptchaStatus(request.body.enabled, request.user, request.body.siteKey);
   invalidateIntegrationStatus('recaptcha');
   await recordSettingsChange(request.user, 'Updated reCAPTCHA settings.');

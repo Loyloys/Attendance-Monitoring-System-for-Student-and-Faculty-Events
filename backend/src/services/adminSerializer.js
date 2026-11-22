@@ -1,4 +1,5 @@
 import { approvalStatusOf } from '../middleware/authentication.js';
+import { normalizeDepartment } from '../utils/domain.js';
 
 /**
  * Serializes one account for the administrator User Management screen.
@@ -22,7 +23,7 @@ export function serializeAdminUser(user, { eventRegistrationCount = 0, attendanc
     email: user.email || '',
     contact: user.profile.phone || user.email || '',
     role: { student: 'Student', faculty: 'Faculty', admin: 'Admin' }[user.profile.role],
-    department: user.profile.department || '',
+    department: normalizeDepartment(user.profile.department),
     status: user.archivedAt ? 'Archived' : user.isActive ? 'Active' : 'Inactive',
     // Retained for eligibility checks and existing clients; authentication
     // continues to enforce legacy pending/rejected states.
@@ -52,7 +53,7 @@ export function serializeAdminAttendance(record, user, event) {
     personId: user.accountId,
     name: user.profile.displayName,
     role: user.profile.role === 'faculty' ? 'Faculty' : 'Student',
-    department: user.profile.department || '',
+    department: normalizeDepartment(user.profile.department),
     status: record.status[0].toUpperCase() + record.status.slice(1),
     scannedAt: new Date(record.recordedAt).toISOString(),
     source: record.source || 'Scan',

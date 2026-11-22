@@ -8,10 +8,14 @@ process.env.NODE_ENV = 'test';
 process.env.CUSTOM_GOOGLE_CLIENT_ID = configuredClientId;
 process.env.GOOGLE_DRIVE_CLIENT_ID = configuredDriveClientId;
 process.env.GOOGLE_CALENDAR_CLIENT_ID = configuredCalendarClientId;
+process.env.RECAPTCHA_SECRET_KEY = 'test-single-recaptcha-secret';
 process.env.EVENT_QR_ENCRYPTION_KEY = 'test-only-encryption-key-with-at-least-32-characters';
 
 const { SystemSetting } = await import('../src/models/index.js');
-const { updateGoogleOAuthSettings } = await import('../src/controllers/adminController.js');
+const {
+  updateGoogleOAuthSettings,
+  updateRecaptchaSettings,
+} = await import('../src/controllers/adminController.js');
 const {
   FIREBASE_WEB_CONFIG_SETTING,
   GOOGLE_CALENDAR_CLIENT_ID_SETTING,
@@ -134,6 +138,30 @@ test('reCAPTCHA reset removes only its Admin key override and disables the setti
   assert.equal(reset.siteKey, '');
   assert.equal(stored.has(RECAPTCHA_SITE_KEY_SETTING), false);
   assert.equal(stored.get(GOOGLE_OAUTH_SETTING), true);
+});
+
+test('Admin reCAPTCHA site key remains editable and takes precedence over the environment fallback', async () => {
+  stored = new Map([
+    [RECAPTCHA_SITE_KEY_SETTING, 'stale-admin-site-key'],
+    [RECAPTCHA_SETTING, true],
+  ]);
+  installSettingsMocks();
+
+  const saved = await setRecaptchaStatus(true, { _id: 'admin-test' }, 'updated-admin-site-key');
+  const status = await recaptchaStatus();
+
+  assert.equal(saved.siteKey, 'updated-admin-site-key');
+  assert.equal(status.siteKey, 'updated-admin-site-key');
+});
+
+test('Admin Settings rejects reCAPTCHA secret fields', async () => {
+  await assert.rejects(
+    updateRecaptchaSettings({
+      body: { enabled: false, secretKey: 'not-accepted' },
+      user: {},
+    }, {}),
+    (error) => error.status === 400,
+  );
 });
 
 test('map-picker reset clears the encrypted key and restores the hidden default', async () => {

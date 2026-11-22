@@ -1,4 +1,5 @@
 import { approvalStatusOf } from '../middleware/authentication.js';
+import { normalizeDepartment } from '../utils/domain.js';
 
 export function serializeAuthUser(user) {
   return {
@@ -10,7 +11,7 @@ export function serializeAuthUser(user) {
     name: user.profile.displayName,
     role: user.profile.role,
     phone: user.profile.phone || '',
-    department: user.profile.department || '',
+    department: normalizeDepartment(user.profile.department),
     // Google linkage is public account information; the credential itself is never
     // returned or stored beyond the verified profile fields.
     authProviders: user.authProviders?.length ? [...user.authProviders] : ['password'],

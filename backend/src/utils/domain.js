@@ -19,6 +19,15 @@ export const ROLES = Object.freeze({
  */
 export const DEPARTMENTS = Object.freeze(['IT', 'BSEMC', 'BSFT', 'BSAT', 'BSET']);
 
+export function normalizeDepartment(value) {
+  const department = String(value || '').trim();
+  const compact = department.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (['it', 'bsit', 'bachelorofscienceininformationtechnology', 'bsininformationtechnology', 'informationtechnology', 'informationtechnologytechnology'].includes(compact)) {
+    return 'IT';
+  }
+  return department;
+}
+
 /**
  * The pending role an account request gets from the applicant's VERIFIED Google
  * email domain. The match is exact and case-insensitive on the whole domain:

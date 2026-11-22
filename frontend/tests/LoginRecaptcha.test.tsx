@@ -1,9 +1,20 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import Login from '../src/auth/Login';
+
+declare global {
+  interface Window {
+    grecaptcha?: {
+      ready: (callback: () => void) => void;
+      render: (element: HTMLElement, options: { sitekey: string }) => number;
+      getResponse?: (widgetId?: number) => string;
+      reset?: (widgetId?: number) => void;
+    };
+  }
+}
 
 // Mock AuthContext
 vi.mock('../src/context/AuthContext', () => ({
@@ -27,11 +38,18 @@ const mockGoogleConfig = eventApi.googleConfig as ReturnType<typeof vi.fn>;
 
 const mockLogin = vi.fn();
 
+function recaptchaStatus(enabled: boolean, configured = true, siteKey = 'test-site-key') {
+  return {
+    enabled,
+    available: true,
+    configured,
+    siteKey,
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
-  // @vitest-environment jsdom does not expose VITE_* variables by default.
-  // Use Vitest's env override so the login page can render the widget.
-  vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', '6LfUBQIuAAAAACQCJt4qlrNE1HouYfGgRmfFukCO');
+  delete window.grecaptcha;
   mockUseAuth.mockReturnValue({
     login: mockLogin,
     loginWithGoogle: vi.fn(),
@@ -54,12 +72,13 @@ beforeEach(() => {
     policy: 'open',
   });
   // Default: reCAPTCHA disabled
-  mockRecaptchaSettings.mockResolvedValue({ enabled: false, available: true, configured: true });
+  mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(false));
   mockLogin.mockResolvedValue({ id: 'user1', role: 'student', name: 'Test User' });
 });
 
 afterEach(() => {
   cleanup();
+  document.querySelectorAll('script[data-recaptcha-script]').forEach(script => script.remove());
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });
@@ -83,8 +102,15 @@ async function fillAndSubmit(identifier = 'testuser', password = 'password123') 
 }
 
 describe('Login reCAPTCHA', () => {
+  it('does not show the account request link', () => {
+    renderLogin();
+
+    expect(screen.queryByText(/need an account/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /request one separately/i })).not.toBeInTheDocument();
+  });
+
   it('hides the reCAPTCHA checkbox when disabled', async () => {
-    mockRecaptchaSettings.mockResolvedValue({ enabled: false, available: true, configured: true });
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(false));
 
     renderLogin();
 
@@ -97,7 +123,7 @@ describe('Login reCAPTCHA', () => {
   });
 
   it('shows the reCAPTCHA checkbox when enabled, configured, and site key is loaded', async () => {
-    mockRecaptchaSettings.mockResolvedValue({ enabled: true, available: true, configured: true });
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true));
 
     renderLogin();
 
@@ -109,10 +135,12 @@ describe('Login reCAPTCHA', () => {
     expect(
       screen.getByTestId('g-recaptcha') ?? document.querySelector('.g-recaptcha')
     ).toBeInTheDocument();
+    expect(screen.getByTestId('g-recaptcha')).toHaveClass('g-recaptcha');
   });
 
   it('does not allow password login when enabled reCAPTCHA is not fully configured', async () => {
-    mockRecaptchaSettings.mockResolvedValue({ enabled: true, available: true, configured: false });
+    vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', '');
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true, false, ''));
 
     renderLogin();
 
@@ -121,7 +149,7 @@ describe('Login reCAPTCHA', () => {
     });
 
     expect(screen.queryByTestId('g-recaptcha')).not.toBeInTheDocument();
-    expect(screen.getByText(/enabled but not fully configured/i)).toBeInTheDocument();
+    expect(screen.getByText(/recaptcha is enabled but not fully configured/i)).toBeInTheDocument();
 
     await fillAndSubmit();
     expect(mockLogin).not.toHaveBeenCalled();
@@ -145,7 +173,7 @@ describe('Login reCAPTCHA', () => {
     vi.useFakeTimers();
     mockRecaptchaSettings
       .mockRejectedValueOnce(new Error('Server unavailable'))
-      .mockResolvedValueOnce({ enabled: false, available: true, configured: true });
+      .mockResolvedValueOnce(recaptchaStatus(false));
 
     renderLogin();
 
@@ -161,7 +189,7 @@ describe('Login reCAPTCHA', () => {
   });
 
   it('does not show a disabled state when the settings response is unavailable', async () => {
-    mockRecaptchaSettings.mockResolvedValue({ enabled: true, available: true, configured: true });
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true));
 
     renderLogin();
 
@@ -173,9 +201,9 @@ describe('Login reCAPTCHA', () => {
   });
 
   it('blocks login when reCAPTCHA is enabled, configured, and no token is provided', async () => {
-    mockRecaptchaSettings.mockResolvedValue({ enabled: true, available: true, configured: true });
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true));
     // Simulate grecaptcha not having a token
-    (window as any).grecaptcha = {
+    window.grecaptcha = {
       ready: (callback: () => void) => callback(),
       render: () => 0,
       getResponse: () => '',
@@ -204,8 +232,8 @@ describe('Login reCAPTCHA', () => {
   });
 
   it('allows login when reCAPTCHA is disabled without a token', async () => {
-    mockRecaptchaSettings.mockResolvedValue({ enabled: false, available: true, configured: true });
-    (window as any).grecaptcha = undefined;
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(false));
+    delete window.grecaptcha;
 
     renderLogin();
 
@@ -225,5 +253,20 @@ describe('Login reCAPTCHA', () => {
     });
 
     expect(mockLogin).toHaveBeenCalledWith('testuser', 'password123', undefined);
+  });
+
+  it('uses the frontend site-key fallback when no Admin override is saved', async () => {
+    vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', 'frontend-site-key');
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true, true, ''));
+    window.grecaptcha = {
+      ready: (callback: () => void) => callback(),
+      render: vi.fn((_element: HTMLElement, options: { sitekey: string }) => {
+        expect(options.sitekey).toBe('frontend-site-key');
+        return 0;
+      }),
+    };
+
+    renderLogin();
+    await waitFor(() => expect(window.grecaptcha?.render).toHaveBeenCalledOnce());
   });
 });

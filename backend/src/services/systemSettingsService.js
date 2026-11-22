@@ -180,7 +180,7 @@ export async function setRecaptchaStatus(enabled, actor, siteKey) {
 }
 
 export function recaptchaIsConfigured() {
-  const secretKey = process.env.RECAPTCHA_SECRET_KEY;
+  const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
   if (!secretKey) {
     return { available: false, detail: 'reCAPTCHA is not configured on the server. Set RECAPTCHA_SECRET_KEY before enabling.' };
   }

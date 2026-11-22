@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   Eye,
@@ -424,10 +424,6 @@ const Login: React.FC = () => {
               {isLoading ? <><Loader2 size={18} className="animate-spin" aria-hidden="true" /> Signing in...</> : <><LogIn size={18} aria-hidden="true" /> Sign in</>}
             </button>
           </form>
-
-          <p className="mt-5 text-center text-sm text-slate-600">
-            Need an account? <Link to="/signup" className="auth-light-link">Request one separately</Link>
-          </p>
 
           <p className="mt-7 flex items-center justify-center gap-2 border-t border-slate-100 pt-5 text-xs font-semibold text-slate-400 lg:hidden">
             <ShieldCheck size={14} aria-hidden="true" /> Secure event-only access
