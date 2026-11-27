@@ -1,17 +1,17 @@
 import { Router } from 'express';
 import express from 'express';
-import * as controller from '../controllers/adminController.js';
-import { requireAuthentication } from '../middleware/authentication.js';
-import { requireAdmin } from '../middleware/admin.js';
-import { requireAdminSettingsAccess, requireAdminSettingsChange } from '../middleware/adminSettingsAccess.js';
+import * as controller from '../../controllers/adminController.js';
+import { requireAuthentication } from '../../middleware/authentication.js';
+import { requireAdmin } from '../../middleware/admin.js';
+import { requireAdminSettingsAccess, requireAdminSettingsChange } from '../../middleware/adminSettingsAccess.js';
 import {
   adminSettingsPinLimiter,
   attendanceWriteLimiter,
   driveUploadLimiter,
   emailActionLimiter,
   integrationValidationLimiter,
-} from '../middleware/rateLimits.js';
-import { asyncRoute } from '../utils/errors.js';
+} from '../../middleware/rateLimits.js';
+import { asyncRoute } from '../../utils/errors.js';
 
 const router = Router();
 // The login page must read the persisted enforcement state before a session

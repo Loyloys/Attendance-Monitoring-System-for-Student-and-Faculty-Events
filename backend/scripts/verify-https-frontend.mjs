@@ -153,13 +153,13 @@ if (!trusted) {
 console.log('2. Password login issues a session cookie');
 const jar = new Jar();
 try {
-  const csrf = await call(jar, `${FRONTEND}/api/auth/csrf/`);
+  const csrf = await call(jar, `${FRONTEND}/api/v1/auth/csrf/`);
   check(csrf.status === 200, 'CSRF token issued', `status ${csrf.status}`);
   if (csrf.status !== 200 || !csrf.body?.csrfToken) {
     throw new Error(`no CSRF token (status ${csrf.status}); is the isolated API running on 8100?`);
   }
 
-  const login = await call(jar, `${FRONTEND}/api/auth/login/`, {
+  const login = await call(jar, `${FRONTEND}/api/v1/auth/login/`, {
     method: 'POST',
     json: { identifier: IDENTIFIER, password: PASSWORD },
     headers: { 'X-CSRFToken': csrf.body.csrfToken, Origin: FRONTEND },
@@ -185,11 +185,11 @@ console.log('');
 
 console.log('3. Authenticated requests use the session');
 try {
-  const me = await call(jar, `${FRONTEND}/api/auth/me/`);
-  check(me.status === 200, 'GET /api/auth/me/ succeeds with the session cookie', `status ${me.status}`);
+  const me = await call(jar, `${FRONTEND}/api/v1/auth/me/`);
+  check(me.status === 200, 'GET /api/v1/auth/me/ succeeds with the session cookie', `status ${me.status}`);
   check(me.body?.username === IDENTIFIER, 'the session resolves to the signed-in account', `got ${me.body?.username}`);
-  const events = await call(jar, `${FRONTEND}/api/events/`);
-  check(events.status === 200, 'GET /api/events/ succeeds (a protected read)', `status ${events.status}`);
+  const events = await call(jar, `${FRONTEND}/api/v1/events/`);
+  check(events.status === 200, 'GET /api/v1/events/ succeeds (a protected read)', `status ${events.status}`);
 } catch (error) {
   fail('authenticated request threw', error.message);
 }
@@ -199,7 +199,7 @@ console.log('4. Session refresh (no re-authentication)');
 try {
   const refreshed = new Jar();
   for (const [name, value] of jar.cookies) refreshed.cookies.set(name, value);
-  const me = await call(refreshed, `${FRONTEND}/api/auth/me/`);
+  const me = await call(refreshed, `${FRONTEND}/api/v1/auth/me/`);
   check(me.status === 200, 'the session survives a refresh', `status ${me.status}`);
   check(me.body?.username === IDENTIFIER, 'the refreshed session is the same account', `got ${me.body?.username}`);
 } catch (error) {
@@ -209,13 +209,13 @@ console.log('');
 
 console.log('5. Logout destroys the session');
 try {
-  const csrf = await call(jar, `${FRONTEND}/api/auth/csrf/`);
-  const logout = await call(jar, `${FRONTEND}/api/auth/logout/`, {
+  const csrf = await call(jar, `${FRONTEND}/api/v1/auth/csrf/`);
+  const logout = await call(jar, `${FRONTEND}/api/v1/auth/logout/`, {
     method: 'POST',
     headers: { 'X-CSRFToken': csrf.body?.csrfToken ?? '', Origin: FRONTEND },
   });
   check(logout.status === 204, 'logout returns 204', `status ${logout.status}`);
-  const after = await call(jar, `${FRONTEND}/api/auth/me/`);
+  const after = await call(jar, `${FRONTEND}/api/v1/auth/me/`);
   check(after.status === 401, 'the session is no longer accepted after logout', `status ${after.status}`);
 } catch (error) {
   fail('logout flow threw', error.message);

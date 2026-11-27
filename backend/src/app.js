@@ -15,22 +15,59 @@ import {
   configureRateLimitCollection,
   trafficMetricsMiddleware,
 } from './middleware/rateLimits.js';
-import { LOCATION_POLICY } from './utils/domain.js';
-import apiRoutes from './routes/index.js';
+import { normalizeApiPath } from './utils/apiPath.js';
+import {
+  CURRENT_API_VERSION,
+  createApiRouter,
+  SUPPORTED_API_VERSIONS,
+} from './routes/index.js';
 
-function requestLogGroup(request) {
-  const path = request.path || '';
-  if (path.startsWith('/api/auth/login/')) return 'auth-login';
-  if (path.startsWith('/api/auth/email/') || path.startsWith('/api/auth/password/')) return 'auth-email';
-  if (path.startsWith('/api/auth/google/')) return 'google-auth';
-  if (path.startsWith('/api/attendance/') || path.includes('/registrations/')) return 'attendance';
-  if (path.startsWith('/api/reports/') || path.startsWith('/api/certificates/')) return 'reports';
-  if (path.startsWith('/api/admin/reports/google-drive/')) return 'drive-upload';
+export function requestLogGroup(request) {
+  const normalizedPath = normalizeApiPath(request.originalUrl || request.path || '');
+  const path = normalizedPath.endsWith('/') ? normalizedPath : `${normalizedPath}/`;
+  if (path.startsWith('/auth/login/')) return 'auth-login';
+  if (path.startsWith('/auth/email/') || path.startsWith('/auth/password/')) return 'auth-email';
+  if (path.startsWith('/auth/google/')) return 'google-auth';
+  if (path.startsWith('/attendance/') || path.includes('/registrations/')) return 'attendance';
+  if (path.startsWith('/reports/') || path.startsWith('/certificates/')) return 'reports';
+  if (path.startsWith('/admin/reports/google-drive/')) return 'drive-upload';
   if (path.includes('/settings/integrations/')) return 'integration-validation';
-  if (path.startsWith('/api/admin/')) return 'admin';
-  if (path.startsWith('/api/events/')) return 'events';
-  if (path === '/api/health/') return 'health';
+  if (path.startsWith('/admin/')) return 'admin';
+  if (path.startsWith('/events/')) return 'events';
+  if (path === '/health/') return 'health';
   return 'api-other';
+}
+
+function apiVersionHeaders(request, response, next) {
+  const originalUrl = request.originalUrl || request.path || '';
+  const requestPath = originalUrl.split(/[?#]/, 1)[0];
+  const versionMatch = /^\/api\/(v\d+)(?=\/|$)/i.exec(requestPath);
+  const requestedVersion = versionMatch?.[1].toLowerCase();
+
+  if (requestedVersion && !SUPPORTED_API_VERSIONS.includes(requestedVersion)) {
+    response.set('X-API-Version', 'unknown');
+    request.unsupportedApiVersion = true;
+    return next();
+  }
+
+  response.set('X-API-Version', requestedVersion || CURRENT_API_VERSION);
+  if (!requestedVersion) {
+    const successor = originalUrl.replace(
+      /^\/api(?=\/|$)/i,
+      `/api/${CURRENT_API_VERSION}`,
+    );
+    response.set('Deprecation', 'true');
+    response.set('Link', `<${successor}>; rel="successor-version"`);
+  }
+  return next();
+}
+
+function rejectUnsupportedApiVersion(request, response, next) {
+  if (!request.unsupportedApiVersion) return next();
+  return response.status(404).json({
+    detail: 'Unsupported API version.',
+    supported: SUPPORTED_API_VERSIONS,
+  });
 }
 
 export async function createApp() {
@@ -102,9 +139,10 @@ export async function createApp() {
     crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
   }));
   app.use(securityHeaders);
+  app.use('/api', apiVersionHeaders);
   morgan.token('request-group', requestLogGroup);
   app.use(morgan(':method :request-group :status :response-time ms', {
-    skip: (request) => request.path === '/api/health/',
+    skip: (request) => normalizeApiPath(request.originalUrl || request.path || '') === '/health/',
   }));
   app.use(express.json({ limit: '1mb', strict: true }));
   app.use(cookieParser());
@@ -124,32 +162,10 @@ export async function createApp() {
     },
   }));
   app.use(originGuard);
-  app.use('/api', loadAuthentication, trafficMetricsMiddleware, apiLimiter, csrfProtection);
-  // The label and the cookie names are public: the first so the frontend can
-  // label a test instance honestly, the second so it can read the CSRF cookie
-  // this instance actually issues.
-  //
-  // The effective location policy is published for the same reason. A test
-  // instance is configured to a STRICT fence, and "configured to 0 m slack" is
-  // only worth anything if it can be confirmed against the process that is
-  // actually serving requests. Reading it back here proves the value reached
-  // LOCATION_POLICY rather than being assumed from the launcher's shell.
-  app.get('/api/health/', (request, response) => response.json({
-    status: 'ok',
-    database: 'mongodb',
-    environment: env.nodeEnvironment,
-    deploymentLabel: env.deploymentLabel,
-    csrfCookieName: env.csrfCookieName,
-    // The limits actually in force, as the request handlers see them.
-    // Read-only and instance-specific: it describes this server, it does not
-    // let a caller change anything.
-    locationPolicy: {
-      maxAccuracyMeters: LOCATION_POLICY.maxAccuracyMeters,
-      maxAgeSeconds: LOCATION_POLICY.maxAgeSeconds,
-      slackMeters: LOCATION_POLICY.slackMeters,
-    },
-  }));
-  app.use('/api', apiRoutes);
+  app.use('/api', loadAuthentication, trafficMetricsMiddleware, apiLimiter, rejectUnsupportedApiVersion, csrfProtection);
+  const apiRouter = createApiRouter(CURRENT_API_VERSION);
+  app.use(`/api/${CURRENT_API_VERSION}`, apiRouter);
+  app.use('/api', apiRouter);
   app.use(notFound);
   app.use(errorHandler);
   app.locals.sessionClient = sessionClient;

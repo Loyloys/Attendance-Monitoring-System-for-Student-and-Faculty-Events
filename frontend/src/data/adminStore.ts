@@ -247,7 +247,7 @@ export interface EvaluationResponse {
 
 /**
  * One per-event feedback response a student or faculty member submitted after
- * attendance (`POST /api/events/:id/feedback/`).
+ * attendance (`POST /api/v1/events/:id/feedback/`).
  *
  * A SEPARATE RECORD FROM `EvaluationResponse`. The evaluation form and its
  * compiled answers are one mechanism; this is the rating-and-comments the

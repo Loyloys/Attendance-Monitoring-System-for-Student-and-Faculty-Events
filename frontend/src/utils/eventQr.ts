@@ -125,8 +125,8 @@ export async function runWithValidatedLocation<T>({
 /**
  * The location-quality limits the SERVER is actually enforcing.
  *
- * Read from `/api/health/` rather than hard-coded here, so an operator who
- * The browser uses the server's freshness limit and leaves reported accuracy
+ * Read from the API health endpoint rather than hard-coded here. The browser
+ * uses the server's freshness limit and leaves reported accuracy
  * informational. The server independently decides whether coordinates are
  * inside the event geofence.
  */

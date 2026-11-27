@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import * as controller from '../controllers/adminEventController.js';
-import { requireAdmin } from '../middleware/admin.js';
-import { reportGenerationLimiter } from '../middleware/rateLimits.js';
-import { asyncRoute } from '../utils/errors.js';
+import * as controller from '../../controllers/adminEventController.js';
+import { requireAdmin } from '../../middleware/admin.js';
+import { reportGenerationLimiter } from '../../middleware/rateLimits.js';
+import { asyncRoute } from '../../utils/errors.js';
 
 const router = Router();
 router.use('/admin', requireAdmin);

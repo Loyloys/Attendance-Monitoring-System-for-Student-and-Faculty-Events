@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import * as controller from '../controllers/eventController.js';
-import { requireAuthentication, requireRole } from '../middleware/authentication.js';
-import { attendanceWriteLimiter } from '../middleware/rateLimits.js';
-import { asyncRoute } from '../utils/errors.js';
+import * as controller from '../../controllers/eventController.js';
+import { requireAuthentication, requireRole } from '../../middleware/authentication.js';
+import { attendanceWriteLimiter } from '../../middleware/rateLimits.js';
+import { asyncRoute } from '../../utils/errors.js';
 
 const router = Router();
 router.use(requireAuthentication);

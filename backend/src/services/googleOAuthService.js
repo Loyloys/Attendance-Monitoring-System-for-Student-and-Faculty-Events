@@ -7,6 +7,7 @@ import { googleClientIdStatus } from './systemSettingsService.js';
 
 export const GOOGLE_CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
 export const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+// These paths are frozen because deployed Google OAuth clients have them registered as redirect URIs.
 export const GOOGLE_DRIVE_OAUTH_CALLBACK_PATH = '/api/auth/google/drive/callback/';
 export const GOOGLE_CALENDAR_OAUTH_CALLBACK_PATH = '/api/auth/google/calendar/callback/';
 const OAUTH_REQUEST_TIMEOUT_MS = 8_000;

@@ -29,7 +29,7 @@ function Test-ListeningPort([int]$Port) {
 
 function Test-ApiReady {
     try {
-        $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health/" -TimeoutSec 2
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/health/" -TimeoutSec 2
         return $health.status -eq "ok"
     } catch {
         return $false

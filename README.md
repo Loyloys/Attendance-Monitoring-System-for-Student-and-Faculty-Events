@@ -237,7 +237,7 @@ The launcher checks Node and MongoDB, creates `backend/.env` from the example wi
 Health check:
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8000/api/health/
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/health/
 ```
 
 ### Isolated test instance
@@ -259,10 +259,10 @@ powershell -ExecutionPolicy Bypass -File .\start-e2e.ps1
 
 This starts MongoDB, seeds the fixtures, and launches the API and UI. It **never reads or edits `backend/.env`**: every setting is exported into the child processes only, and a process variable outranks the `.env` file, so the live configuration and the live backend are left exactly as they were. The launcher also refuses to start if the database is not marked as a test database, or if any port would collide with a live one.
 
-The instance runs with a **strict geofence**: `LOCATION_FENCE_SLACK_METERS=0`, so the limit is `radius + 0` and a "150 m" venue accepts exactly 150 m rather than the shipped default's 175 m. Max accuracy is 100 m, one-shot fix age is 120 s (2 minutes), and **continuous-tracking freshness is a separate, stricter 30 s** (`ATTENDANCE_MAX_OBSERVATION_AGE_SECONDS`). All four are set explicitly and printed at startup, and the effective location values are published on `/api/health/` so a run confirms the configuration instead of assuming it:
+The instance runs with a **strict geofence**: `LOCATION_FENCE_SLACK_METERS=0`, so the limit is `radius + 0` and a "150 m" venue accepts exactly 150 m rather than the shipped default's 175 m. Max accuracy is 100 m, one-shot fix age is 120 s (2 minutes), and **continuous-tracking freshness is a separate, stricter 30 s** (`ATTENDANCE_MAX_OBSERVATION_AGE_SECONDS`). All four are set explicitly and printed at startup, and the effective location values are published on `/api/v1/health/` so a run confirms the configuration instead of assuming it:
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8100/api/health/
+Invoke-RestMethod http://127.0.0.1:8100/api/v1/health/
 ```
 
 Then run the browser suite from `frontend\`:
@@ -314,28 +314,37 @@ The Google tests substitute the token verifier through a single test-only seam, 
 
 ## API
 
-The frontend-compatible paths are preserved:
+The current stable API is versioned under `/api/v1/`. Every API response carries
+`X-API-Version`. The old `/api/` paths remain available as a deprecated alias
+and return `Deprecation: true` plus a `Link` header to the v1 equivalent. New
+clients should use `/api/v1/`.
 
-- `GET /api/health/`
-- `GET /api/auth/csrf/`
-- `POST /api/auth/login/`, `POST /api/auth/logout/`, `GET /api/auth/me/`
-- `GET/PATCH /api/profile/`
-- `GET /api/events/`, `GET /api/events/<id>/`
-- `GET /api/events/managed/`
-- `POST /api/events/<id>/registrations/`
-- `POST /api/events/<id>/check-in-code/`
-- `POST /api/attendance/scan/`, `GET /api/attendance/me/`
-- `GET /api/events/<id>/attendance/`
-- `POST /api/events/<id>/feedback/`
-- `GET /api/reports/me.pdf`
-- `GET /api/reports/events/<id>.pdf`
-- `GET /api/certificates/<id>/download/`
-- `GET/POST /api/admin/events/`, `PATCH /api/admin/events/<id>/`, `POST /api/admin/events/<id>/cancel/`
-- `GET /api/admin/state/`
-- `POST/PATCH/DELETE /api/admin/users/`
-- `POST/PATCH/DELETE /api/admin/attendance/`
-- `POST/DELETE /api/admin/forms/`
-- `POST /api/admin/import-legacy-browser/`
+The frontend uses `VITE_API_ROOT` when set and otherwise defaults to `/api/v1`.
+See [docs/api-versioning.md](./docs/api-versioning.md) for the compatibility
+contract, how to add a version, the deprecation policy, and the frozen OAuth
+callback paths.
+
+- `GET /api/v1/health/`
+- `GET /api/v1/versions/`
+- `GET /api/v1/auth/csrf/`
+- `POST /api/v1/auth/login/`, `POST /api/v1/auth/logout/`, `GET /api/v1/auth/me/`
+- `GET/PATCH /api/v1/profile/`
+- `GET /api/v1/events/`, `GET /api/v1/events/<id>/`
+- `GET /api/v1/events/managed/`
+- `POST /api/v1/events/<id>/registrations/`
+- `POST /api/v1/events/<id>/check-in-code/`
+- `POST /api/v1/attendance/scan/`, `GET /api/v1/attendance/me/`
+- `GET /api/v1/events/<id>/attendance/`
+- `POST /api/v1/events/<id>/feedback/`
+- `GET /api/v1/reports/me.pdf`
+- `GET /api/v1/reports/events/<id>.pdf`
+- `GET /api/v1/certificates/<id>/download/`
+- `GET/POST /api/v1/admin/events/`, `PATCH /api/v1/admin/events/<id>/`, `POST /api/v1/admin/events/<id>/cancel/`
+- `GET /api/v1/admin/state/`
+- `POST/PATCH/DELETE /api/v1/admin/users/`
+- `POST/PATCH/DELETE /api/v1/admin/attendance/`
+- `POST/DELETE /api/v1/admin/forms/`
+- `POST /api/v1/admin/import-legacy-browser/`
 
 ## Google sign-in
 
@@ -359,9 +368,9 @@ Google domain membership alone never proves faculty or administrator status. A m
 
 ### How it works
 
-1. The sign-in card asks the backend for a client id and a single-use nonce (`GET /api/auth/google/config/`, then `POST /api/auth/google/session/`). Both live in the HttpOnly session cookie.
+1. The sign-in card asks the backend for a client id and a single-use nonce (`GET /api/v1/auth/google/config/`, then `POST /api/v1/auth/google/session/`). Both live in the HttpOnly session cookie.
 2. Google's official button opens the account chooser in a popup. Google returns an **ID token**; no authorization-code exchange and **no client secret** are involved, and the application never sees a Google password.
-3. The ID token is posted to `POST /api/auth/google/`. The backend verifies it with Google's official `google-auth-library` and re-checks the signature, audience, issuer, expiry and `email_verified`, then matches the `nonce` that ties the credential to the browser session that started the flow.
+3. The ID token is posted to `POST /api/v1/auth/google/`. The backend verifies it with Google's official `google-auth-library` and re-checks the signature, audience, issuer, expiry and `email_verified`, then matches the `nonce` that ties the credential to the browser session that started the flow.
 4. The account is identified by Google's stable `sub` value.
 
 ### Account rules
@@ -376,7 +385,7 @@ Google domain membership alone never proves faculty or administrator status. A m
 
 New accounts are created as **Student** with **no password at all**. A browser-supplied `role` is rejected outright, so nobody can self-assign Faculty or Administrator. Google-only accounts cannot sign in with a password, and that attempt fails with the same generic message used for any wrong password.
 
-Linking an identity to an account you are already signed in to is `POST /api/auth/google/link/`. It never overwrites the account's own email, and a `sub` already owned by another account is refused.
+Linking an identity to an account you are already signed in to is `POST /api/v1/auth/google/link/`. It never overwrites the account's own email, and a `sub` already owned by another account is refused.
 
 ### Set up Google Cloud
 
@@ -474,7 +483,7 @@ Used **only** by the `institutional` policy. It is the approved Google Workspace
 
 The check runs **server-side against the verified `hd` claim** from the ID token, after `google-auth-library` has already validated the signature. It deliberately does **not** use the email address suffix, and it does not trust anything the browser sends. Personal Gmail accounts carry no `hd` claim at all and are refused with a clear message.
 
-`GET /api/auth/google/config/` reports the `mode` and the `policy` actually in force, plus `domainRestricted`, `openRegistration`, `developmentTesting` and `schoolApproved`. `schoolApproved` is driven by a separate `GOOGLE_SCHOOL_APPROVED` flag and is **never** inferred from a domain list or from the policy: a working configuration is not a school authorisation.
+`GET /api/v1/auth/google/config/` reports the `mode` and the `policy` actually in force, plus `domainRestricted`, `openRegistration`, `developmentTesting` and `schoolApproved`. `schoolApproved` is driven by a separate `GOOGLE_SCHOOL_APPROVED` flag and is **never** inferred from a domain list or from the policy: a working configuration is not a school authorisation.
 
 #### Private development testing (`development_test`)
 
@@ -495,15 +504,15 @@ GOOGLE_DEV_TEST_EMAILS=your.address@gmail.com,second.tester@gmail.com
 
 ### If Google is not configured
 
-`GET /api/auth/google/config/` reports `enabled: false` and `mode: "unavailable"`, and the card shows *"Google sign-in is not available on this server yet"* above a working ID/password form. No existing sign-in path is lost.
+`GET /api/v1/auth/google/config/` reports `enabled: false` and `mode: "unavailable"`, and the card shows *"Google sign-in is not available on this server yet"* above a working ID/password form. No existing sign-in path is lost.
 
 ### New API endpoints
 
-- `GET /api/auth/google/config/`
-- `POST /api/auth/google/session/`
-- `POST /api/auth/google/`
-- `POST /api/auth/google/complete-profile/`
-- `POST /api/auth/google/link/`
+- `GET /api/v1/auth/google/config/`
+- `POST /api/v1/auth/google/session/`
+- `POST /api/v1/auth/google/`
+- `POST /api/v1/auth/google/complete-profile/`
+- `POST /api/v1/auth/google/link/`
 
 All unsafe routes sit behind the existing CSRF middleware and trusted-origin check.
 

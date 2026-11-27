@@ -3,7 +3,7 @@
  *
  * Answers two questions with evidence rather than inference:
  *   1. Does an EventFeedback row exist for the seeded event E2E-STUDENTS-ONLY?
- *   2. If it does, does /api/admin/state/ (read through an administrator
+ *   2. If it does, does /api/v1/admin/state/ (read through an administrator
  *      session) actually return it under that event?
  *
  * PRIVACY. Comment TEXT is never printed. Only the rating, the submission time,

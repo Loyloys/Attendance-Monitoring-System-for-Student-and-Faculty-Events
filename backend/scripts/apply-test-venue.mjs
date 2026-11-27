@@ -102,7 +102,7 @@ if (needsCreatedAt) payload.createdAt = new Date();
 // The Event model declares `_id: { type: String, default: () => crypto.randomUUID() }`.
 // A raw insertOne that omits `_id` lets MongoDB assign an ObjectId instead, which
 // Mongoose then cannot cast back to a String UUID - so EVERY event-scoped route
-// (`/api/events/:id/...`, `/api/admin/events/:id/qr/...`) answers "Event not
+// (`/api/v1/events/:id/...`, `/api/v1/admin/events/:id/qr/...`) answers "Event not
 // found" even though the document exists. The id is therefore supplied explicitly
 // here, matching the model. An existing event whose `_id` is an ObjectId is
 // re-created with a UUID rather than updated in place, because MongoDB cannot

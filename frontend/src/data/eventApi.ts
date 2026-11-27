@@ -244,7 +244,7 @@ export type SavedVenueRequest = {
   isolatedTestRecord?: boolean;
 };
 
-const API_ROOT = '/api';
+const API_ROOT = (import.meta.env.VITE_API_ROOT || '/api/v1').replace(/\/+$/, '');
 let csrfToken: string | null = null;
 
 export class ApiError extends Error {
@@ -316,7 +316,7 @@ let pending: Promise<EnvironmentInfo> | null = null;
 export function loadEnvironment(): Promise<EnvironmentInfo> {
   if (current) return Promise.resolve(current);
   if (pending) return pending;
-  const request = fetch('/api/health/', { credentials: 'include' })
+  const request = fetch(`${API_ROOT}/health/`, { credentials: 'include' })
     .then((response) => (response.ok ? response.json() : Promise.reject(new Error('unreachable'))))
     .then((payload: Partial<EnvironmentInfo>) => {
       current = {
@@ -893,6 +893,7 @@ export const eventApi = {
   health() {
     return requestJson<{
       status: string;
+      apiVersion: string;
       deploymentLabel?: string;
       locationPolicy?: { maxAccuracyMeters: number; maxAgeSeconds: number; slackMeters: number };
     }>('/health/');

@@ -1,10 +1,10 @@
 import { Router } from 'express';
-import * as controller from '../controllers/authController.js';
-import { requireAuthentication, requireRole } from '../middleware/authentication.js';
-import { requireObjectBody } from '../controllers/authController.js';
-import { loginLimiter, googleAuthLimiter, emailActionLimiter } from '../middleware/rateLimits.js';
-import { requireAdminSettingsAccess, requireAdminSettingsChange } from '../middleware/adminSettingsAccess.js';
-import { asyncRoute } from '../utils/errors.js';
+import * as controller from '../../controllers/authController.js';
+import { requireAuthentication, requireRole } from '../../middleware/authentication.js';
+import { requireObjectBody } from '../../controllers/authController.js';
+import { loginLimiter, googleAuthLimiter, emailActionLimiter } from '../../middleware/rateLimits.js';
+import { requireAdminSettingsAccess, requireAdminSettingsChange } from '../../middleware/adminSettingsAccess.js';
+import { asyncRoute } from '../../utils/errors.js';
 
 const router = Router();
 
@@ -44,8 +44,9 @@ router.get(
 );
 router.get('/auth/google/calendar/status/', requireAuthentication, asyncRoute(controller.googleCalendarStatus));
 router.get('/auth/google/drive/status/', requireAuthentication, requireRole('admin'), asyncRoute(controller.googleDriveStatus));
-// The callback uses the signed session state and does not need a second login
-// prompt; its authorization code is exchanged only on the backend.
+// The callback uses signed session state; its authorization code is exchanged
+// only on the backend. Keep the unversioned callback URLs registered with Google
+// working while the same router is mounted under both API prefixes.
 router.get('/auth/google/drive/callback/', asyncRoute(controller.googleCalendarCallback));
 router.get('/auth/google/calendar/callback/', asyncRoute(controller.googleCalendarCallback));
 

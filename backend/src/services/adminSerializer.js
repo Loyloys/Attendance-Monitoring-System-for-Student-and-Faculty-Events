@@ -81,7 +81,7 @@ export function serializeAdminAttendance(record, user, event) {
  * "Feedback & evaluations" screen.
  *
  * WHY THIS EXISTS. A student's "Event feedback" screen posts to
- * `POST /api/events/:id/feedback/`, which writes an `EventFeedback` row. That
+ * `POST /api/v1/events/:id/feedback/`, which writes an `EventFeedback` row. That
  * collection was previously reachable from NO administrator route, so feedback
  * was stored correctly and then invisible - the screen showed an empty
  * "compiled results" panel and the response looked lost.

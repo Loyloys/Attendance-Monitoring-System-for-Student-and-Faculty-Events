@@ -1,7 +1,7 @@
 import { Router } from 'express';
-import * as controller from '../controllers/venueController.js';
-import { requireAdmin } from '../middleware/admin.js';
-import { asyncRoute } from '../utils/errors.js';
+import * as controller from '../../controllers/venueController.js';
+import { requireAdmin } from '../../middleware/admin.js';
+import { asyncRoute } from '../../utils/errors.js';
 
 const router = Router();
 

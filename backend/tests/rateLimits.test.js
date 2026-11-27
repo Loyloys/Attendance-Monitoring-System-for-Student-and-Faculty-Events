@@ -6,9 +6,11 @@ import test from 'node:test';
 import {
   createMongoRateLimitStore,
   createRateLimiter,
+  endpointGroup,
   enforceRateLimitIdentity,
   trafficMetricsMiddleware,
 } from '../src/middleware/rateLimits.js';
+import { requestLogGroup } from '../src/app.js';
 import { errorHandler } from '../src/middleware/errors.js';
 import { AppError } from '../src/utils/errors.js';
 
@@ -80,6 +82,22 @@ function testApp(limiter, { trustProxy = false, userFromHeaders = false } = {}) 
   app.use(errorHandler);
   return app;
 }
+
+test('legacy and versioned API paths use the same rate-limit and request log groups', () => {
+  const paths = [
+    '/api/auth/login/',
+    '/api/v1/auth/login/',
+    '/api/v1/auth/login',
+    '/API/V1/AUTH/LOGIN/',
+  ];
+  assert.deepEqual(paths.map((originalUrl) => endpointGroup({ originalUrl })), ['login', 'login', 'login', 'login']);
+  assert.deepEqual(paths.map((originalUrl) => requestLogGroup({ originalUrl })), [
+    'auth-login',
+    'auth-login',
+    'auth-login',
+    'auth-login',
+  ]);
+});
 
 test('anonymous IP limits ignore spoofed forwarding headers and return a generic 429 with Retry-After', async (t) => {
   const events = [];
@@ -255,7 +273,8 @@ test('burst token bucket throttles fixed-window boundary bursts', async () => {
   assert.match(response.headers['ratelimit-reset'], /^\d+$/);
 });
 
-test('verified Google identity budgets are shared across requests and fail closed', async () => {
+test('verified Google identity budgets are shared across requests and fail closed', async (t) => {
+  t.mock.method(Date, 'now', () => 1_000);
   const store = memoryRateLimitStore();
   const app = express();
   app.use(trafficMetricsMiddleware);

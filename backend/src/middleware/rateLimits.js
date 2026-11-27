@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
+import { normalizeApiPath } from '../utils/apiPath.js';
 
 const RATE_LIMIT_DETAIL = 'Too many requests. Try again shortly.';
 const SERVICE_UNAVAILABLE_DETAIL = 'Service temporarily unavailable. Please try again shortly.';
@@ -132,8 +133,9 @@ export function recordTrafficMetric({ event, status, group, identity, secret = e
   console.warn(JSON.stringify(record));
 }
 
-function endpointGroup(request) {
-  const path = (request.path || '').replace(/^\/api(?=\/|$)/, '');
+export function endpointGroup(request) {
+  const normalizedPath = normalizeApiPath(request.originalUrl || request.path || '');
+  const path = normalizedPath.endsWith('/') ? normalizedPath : `${normalizedPath}/`;
   if (path.startsWith('/auth/login/')) return 'login';
   if (path.startsWith('/auth/email/') || path.startsWith('/auth/password/')) return 'email-action';
   if (path.startsWith('/auth/google/')) return 'google-auth';

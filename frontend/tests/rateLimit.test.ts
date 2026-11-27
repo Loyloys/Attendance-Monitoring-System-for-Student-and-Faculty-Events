@@ -80,7 +80,7 @@ describe('requestJson rate-limit errors', () => {
 
     await expect(eventApi.register('event-1')).rejects.toBeInstanceOf(RateLimitError);
     expect(mockFetch).toHaveBeenCalledTimes(3);
-    expect(mockFetch.mock.calls[0][0]).toContain('/api/health/');
+    expect(mockFetch.mock.calls[0][0]).toContain('/api/v1/health/');
     expect(mockFetch.mock.calls[1][0]).toContain('/auth/csrf/');
     expect(mockFetch.mock.calls[2][0]).toContain('/events/event-1/registrations/');
   });
