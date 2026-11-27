@@ -75,7 +75,7 @@ export async function passwordSetupRequest(request, response) {
 }
 
 export async function googleAuthenticate(request, response) {
-  const result = await authenticateWithGoogle(request, request.body);
+  const result = await authenticateWithGoogle(request, request.body, response);
   if (result.status === 'signed_in') {
     rotateCsrfToken(request, response);
     await recordAudit({ actor: result.user, action: 'login_succeeded', targetUser: result.user, detail: 'Signed in with Google.' });
@@ -86,7 +86,7 @@ export async function googleAuthenticate(request, response) {
 }
 
 export async function googleCompleteProfile(request, response) {
-  const result = await completeGoogleProfile(request, request.body);
+  const result = await completeGoogleProfile(request, request.body, response);
   if (result.status === 'signed_in') {
     rotateCsrfToken(request, response);
     await recordAudit({ actor: result.user, action: 'login_succeeded', targetUser: result.user, detail: 'Signed in with Google.' });

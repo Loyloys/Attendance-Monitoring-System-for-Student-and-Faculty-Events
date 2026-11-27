@@ -259,6 +259,16 @@ export class ApiError extends Error {
   }
 }
 
+export class RateLimitError extends ApiError {
+  readonly retryAfterSeconds: number;
+
+  constructor(message: string, status: number, retryAfterSeconds: number, payload?: unknown) {
+    super(message, status, payload);
+    this.name = 'RateLimitError';
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
 export type GooglePrefill = { name: string; email: string; picture: string };
 
 /** A pending/approved/rejected signup request, as the admin review screen sees it. */
@@ -453,7 +463,8 @@ async function fetchWithTransientRetry(url: string, init: RequestInit, retryable
   for (let attempt = 0; ; attempt += 1) {
     try {
       const response = await fetch(url, init);
-      if (!retryable || response.status < 500 || attempt >= SAFE_REQUEST_RETRY_DELAYS.length) {
+      if (!retryable || response.status < 500 || response.headers.has('Retry-After')
+        || attempt >= SAFE_REQUEST_RETRY_DELAYS.length) {
         return response;
       }
     } catch (error) {
@@ -461,6 +472,16 @@ async function fetchWithTransientRetry(url: string, init: RequestInit, retryable
     }
     await new Promise(resolve => setTimeout(resolve, SAFE_REQUEST_RETRY_DELAYS[attempt]));
   }
+}
+
+function retryAfterSeconds(response: Response, payload: unknown) {
+  const headerValue = Number(response.headers.get('Retry-After'));
+  if (Number.isSafeInteger(headerValue) && headerValue > 0) return headerValue;
+  if (payload && typeof payload === 'object' && 'retryAfterSeconds' in payload) {
+    const bodyValue = Number(payload.retryAfterSeconds);
+    if (Number.isSafeInteger(bodyValue) && bodyValue > 0) return bodyValue;
+  }
+  return 1;
 }
 
 function requestErrorMessage(path: string, status: number) {
@@ -487,6 +508,14 @@ async function requestJson<T>(path: string, init: RequestInit = {}, allowCsrfRet
   syncCsrfCookie();
   const payload = response.status === 204 ? undefined : await response.json().catch(() => undefined);
   if (!response.ok) {
+    if (response.status === 429 || response.status === 503) {
+      const retryAfter = retryAfterSeconds(response, payload);
+      const duration = `${retryAfter} second${retryAfter === 1 ? '' : 's'}`;
+      const message = response.status === 429
+        ? `Too many requests. Try again in ${duration}.`
+        : `Service temporarily unavailable. Try again in ${duration}.`;
+      throw new RateLimitError(message, response.status, retryAfter, payload);
+    }
     if (unsafe && allowCsrfRetry && response.status === 403 && isCsrfFailure(payload)) {
       // The cached token and the server session drifted apart (sign-out, an
       // expired session, or a restarted backend). Drop the token, collect a

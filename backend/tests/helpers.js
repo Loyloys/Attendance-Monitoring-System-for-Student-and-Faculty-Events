@@ -33,11 +33,19 @@ process.env.LOGIN_RATE_LIMIT = '500';
 // exercises far more Google sign-ins in a minute than any real user would, so
 // the budget is raised HERE rather than weakened in the product default (60).
 process.env.GOOGLE_AUTH_RATE_LIMIT = '2000';
+process.env.GOOGLE_AUTH_ACCOUNT_RATE_LIMIT = '2000';
 // The email verification / password-setup endpoints have their own budget. The
 // signup + verify + setup suites legitimately exercise more than the product
 // default (10 per 15 minutes) from a single IP, so the budget is raised HERE
 // rather than weakened in the product default.
 process.env.EMAIL_ACTION_RATE_LIMIT = '500';
+process.env.EMAIL_ACTION_IP_RATE_LIMIT = '5000';
+// Integration tests share a loopback client and deliberately exercise many
+// flows in quick succession. Keep the product burst defaults covered by focused
+// limiter tests rather than making unrelated integration tests share a token bucket.
+process.env.RATE_LIMIT_IP_BURST_LIMIT = '5000';
+process.env.RATE_LIMIT_ACCOUNT_BURST_LIMIT = '5000';
+process.env.RATE_LIMIT_TARGET_BURST_LIMIT = '5000';
 process.env.CUSTOM_GOOGLE_CLIENT_ID = '1234567890-test.apps.googleusercontent.com';
 // Encrypts stored QR credentials. Test-only value; the real one is an operator
 // secret that must never appear in source control.

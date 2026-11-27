@@ -4,6 +4,7 @@ import { AlertCircle, BadgeCheck, Loader2, Mail, ShieldCheck, UserRound } from '
 import { AuthService } from '../data/authService';
 import { useAuth } from '../context/AuthContext';
 import type { GooglePrefill } from '../data/eventApi';
+import { useRateLimitCountdown } from '../utils/useRateLimitCountdown';
 
 /**
  * Step two of Google signup: this is an ACCOUNT REQUEST, not an account.
@@ -18,6 +19,7 @@ const CompleteGoogleProfile: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const { refreshSession } = useAuth();
+  const { isCoolingDown, message: rateLimitMessage, startCountdown } = useRateLimitCountdown();
   const locationState = (location.state as { prefill?: GooglePrefill } | null) ?? {};
   const prefill: GooglePrefill = locationState.prefill ?? { name: '', email: '', picture: '' };
 
@@ -26,6 +28,7 @@ const CompleteGoogleProfile: React.FC = () => {
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (isCoolingDown) return;
     setError('');
     setIsLoading(true);
     try {
@@ -39,7 +42,8 @@ const CompleteGoogleProfile: React.FC = () => {
       }
       navigate('/login/pending', { replace: true, state: { email: prefill.email } });
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'We could not submit your account request.');
+      if (startCountdown(caught)) setError('');
+      else setError(caught instanceof Error ? caught.message : 'We could not submit your account request.');
       setIsLoading(false);
     }
   };
@@ -84,15 +88,15 @@ const CompleteGoogleProfile: React.FC = () => {
             Access requires Administrator approval. Signing up with Google alone grants no role or access.
           </div>
 
-          {error && <p role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-bold leading-5 text-rose-700"><AlertCircle className="mt-0.5 shrink-0" size={16} />{error}</p>}
+          {(rateLimitMessage || error) && <p role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-bold leading-5 text-rose-700"><AlertCircle className="mt-0.5 shrink-0" size={16} />{rateLimitMessage || error}</p>}
 
-          <button type="submit" disabled={isLoading} className="auth-light-button">
-            {isLoading ? <><Loader2 size={18} className="animate-spin" aria-hidden="true" /> Submitting your request...</> : 'Submit account request'}
+          <button type="submit" disabled={isLoading || isCoolingDown} className="auth-light-button">
+            {isLoading ? <><Loader2 size={18} className="animate-spin" aria-hidden="true" /> Submitting your request...</> : isCoolingDown ? rateLimitMessage : 'Submit account request'}
           </button>
           <button
             type="button"
             onClick={abandon}
-            disabled={isLoading}
+            disabled={isLoading || isCoolingDown}
             className="w-full rounded-xl border border-slate-300 px-4 py-3 text-sm font-bold text-slate-700 outline-none transition hover:border-orange-400 hover:bg-orange-50/60 hover:text-orange-700 focus-visible:ring-2 focus-visible:ring-orange-500 focus-visible:ring-offset-2 disabled:opacity-60"
           >
             Cancel

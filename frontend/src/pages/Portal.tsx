@@ -14,6 +14,7 @@ import Announcements from '../components/event/Announcements';
 import PushNotificationControl from '../components/event/PushNotificationControl';
 import { useAuth } from '../context/AuthContext';
 import { eventApi } from '../data/eventApi';
+import { useRateLimitCountdown } from '../utils/useRateLimitCountdown';
 import type { AttendanceSession, EventRecord, MonitoredEventAttendance, MonitoredSession, PersonalAttendanceData } from '../types/eventAttendance';
 
 type View = 'dashboard' | 'events' | 'attended' | 'history' | 'monitor' | 'feedback' | 'profile' | 'announcements';
@@ -22,6 +23,7 @@ const emptyAttendance: PersonalAttendanceData = { summary: { present: 0, late: 0
 export default function Portal() {
   const { user, updateUser } = useAuth();
   const navigate = useNavigate();
+  const { isCoolingDown, message: rateLimitMessage, startCountdown } = useRateLimitCountdown();
   const [searchParams] = useSearchParams();
   const requestedView = searchParams.get('view');
   const initialView: View = ['dashboard', 'events', 'attended', 'history', 'monitor', 'feedback', 'profile', 'announcements'].includes(requestedView || '') ? requestedView as View : 'dashboard';
@@ -120,8 +122,12 @@ export default function Portal() {
 
   const go = useCallback((next: View) => navigate(`/portal?view=${next}`), [navigate]);
   const handleRegister = async (event: EventRecord) => {
+    if (isCoolingDown) return;
     try { const result = await eventApi.register(event.id); toast.success(result.message); await refresh(); }
-    catch (caught) { toast.error(caught instanceof Error ? caught.message : 'Registration failed.'); }
+    catch (caught) {
+      if (startCountdown(caught)) toast.error(caught instanceof Error ? caught.message : 'Too many requests.');
+      else toast.error(caught instanceof Error ? caught.message : 'Registration failed.');
+    }
   };
   const handleRecorded = async (confirmation: { eventName: string; status: string }) => {
     toast.success(confirmation.status === 'pending'
@@ -162,7 +168,7 @@ export default function Portal() {
       {activeSession && activeSession.state !== 'completed' && <AttendanceTracker session={activeSession} onCheckout={setActiveSession} />}
       <EventDashboard user={user} events={events} attendance={attendance} onNavigate={next => go(next as View)} onScan={openScanner} onCertificate={id => void handleDownload('certificate', id)} />
     </div>;
-    if (view === 'events') return <EventList events={events} onRegister={handleRegister} onScan={openScanner} />;
+    if (view === 'events') return <EventList events={events} onRegister={handleRegister} onScan={openScanner} registrationDisabled={isCoolingDown} rateLimitMessage={rateLimitMessage} />;
     if (view === 'attended') return <EventList events={[]} archivedEvents={archivedEvents} archivedOnly onRegister={handleRegister} onScan={openScanner} />;
     if (view === 'history') return <AttendanceHistory data={attendance} onDownload={() => handleDownload('mine')} />;
     if (view === 'monitor' && isFaculty) return <FacultyMonitor events={managedEvents} selectedId={monitoredId} data={monitored} sessions={monitoredSessions} onSelect={setMonitoredId} onRefresh={() => void loadMonitor()} onDownload={() => handleDownload('event', monitoredId)} loading={monitorLoading} />;

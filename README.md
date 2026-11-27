@@ -100,10 +100,11 @@ Replace `SESSION_SECRET` with a random value of at least 32 characters. Importan
 | `TRUSTED_PROXY_ADDRESSES` | Optional comma-separated proxy IPs/CIDRs. Leave empty unless requests arrive through a known reverse proxy; do not use a hop count or wildcard. |
 | `SECURE_COOKIES` | Set `true` behind HTTPS in production. |
 | `API_RATE_LIMIT`, `API_STUDENT_RATE_LIMIT`, `API_FACULTY_RATE_LIMIT`, `API_ADMIN_RATE_LIMIT` | Per-minute API budgets; see the rate-limit defaults below. |
-| `LOGIN_RATE_LIMIT`, `LOGIN_IDENTIFIER_RATE_LIMIT`, `GOOGLE_AUTH_RATE_LIMIT`, `EMAIL_ACTION_RATE_LIMIT`, `EMAIL_ACTION_IP_RATE_LIMIT` | Public login, Google sign-in, and email-action abuse budgets. |
+| `LOGIN_RATE_LIMIT`, `LOGIN_IDENTIFIER_RATE_LIMIT`, `GOOGLE_AUTH_RATE_LIMIT`, `GOOGLE_AUTH_ACCOUNT_RATE_LIMIT`, `EMAIL_ACTION_RATE_LIMIT`, `EMAIL_ACTION_IP_RATE_LIMIT` | Public login, verified Google identity, and email-action abuse budgets. |
 | `ATTENDANCE_WRITE_RATE_LIMIT`, `REPORT_GENERATION_RATE_LIMIT`, `DRIVE_UPLOAD_RATE_LIMIT` | Per-account budgets for sensitive operations. |
 | `DRIVE_UPLOAD_CONCURRENCY` | Maximum simultaneous Drive report uploads per backend instance. |
 | `ADMIN_SETTINGS_PIN_RATE_LIMIT`, `INTEGRATION_VALIDATION_RATE_LIMIT` | Per-account administrator PIN and external-integration check budgets. |
+| `RATE_LIMIT_BURST_WINDOW_SECONDS`, `RATE_LIMIT_IP_BURST_LIMIT`, `RATE_LIMIT_ACCOUNT_BURST_LIMIT`, `RATE_LIMIT_TARGET_BURST_LIMIT` | Short token-bucket burst settings for sensitive groups; defaults are 10 seconds, 100/IP, and 10/account or target, capped by each primary limit. |
 | `SQLITE_SOURCE` | Legacy SQLite source used only by the migration script. |
 | `MIGRATION_BACKUP_DIR` | Destination for pre-migration SQLite backups. |
 | `LOCATION_MAX_ACCURACY_METERS` | Reported location accuracy, in metres, above which a check-in is refused as imprecise. Defaults to `100`. |
@@ -118,24 +119,26 @@ Backend secrets are read only by the backend. No backend secret is exposed throu
 
 ### API traffic protection
 
-The API uses shared, MongoDB-backed fixed-window counters in the existing application database. The `traffic_limit_counters` collection is created by the backend and its expiry index removes old buckets. This keeps limits consistent across backend instances that use the same MongoDB database; counters are not process-local. If MongoDB cannot update a counter, the API fails closed with a generic `503` and `Retry-After: 5` rather than silently disabling protection.
+The API uses shared, MongoDB-backed fixed-window counters in the existing application database, plus short token buckets for sensitive route groups to blunt fixed-window boundary bursts. The `traffic_limit_counters` collection is created by the backend and its expiry index removes old buckets. This keeps limits consistent across backend instances that use the same MongoDB database; counters are not process-local. If MongoDB cannot update a counter, the API fails closed with a generic `503` and `Retry-After: 5` rather than silently disabling protection.
+
+To measure limiter overhead locally, set `TEST_MONGODB_URI` to an approved throwaway database on a non-27017 port, then run `node scripts/benchmark-rate-limiter.mjs` from `backend/`. The script refuses unapproved databases, uses and drops only a uniquely named benchmark collection, and reports baseline versus limited p50/p95 latency and MongoDB writes per second. It must not be pointed at a live or shared application database.
 
 Production defaults are intentionally scoped by endpoint and caller:
 
 | Scope | Default |
 | --- | --- |
-| General anonymous API traffic | 300 requests per IP per minute (`API_RATE_LIMIT`). |
+| General anonymous API traffic | 1,200 requests per IP per minute (`API_RATE_LIMIT`), leaving room for a campus cohort sharing one public IP. |
 | Authenticated API traffic | 240/minute per Student, 360/minute per Faculty, 480/minute per Administrator. Keys use the authenticated account ID and server-stored role, not the browser's role or campus IP. |
-| Password login | 120 requests per IP and 20 per submitted identifier per minute (`LOGIN_RATE_LIMIT`, `LOGIN_IDENTIFIER_RATE_LIMIT`); the existing failed-password lock remains a separate control. Identifier keys are HMACed and do not depend on whether the account exists. |
-| Google sign-in | 60 requests per IP per minute (`GOOGLE_AUTH_RATE_LIMIT`). |
-| Email signup, verification, and password setup | 120 requests per IP and 5 per target/account per 15 minutes (`EMAIL_ACTION_IP_RATE_LIMIT`, `EMAIL_ACTION_RATE_LIMIT`). Target identifiers are keyed with a backend-secret HMAC and are never logged. |
+| Password login | 300 requests per IP and 20 per submitted identifier per minute (`LOGIN_RATE_LIMIT`, `LOGIN_IDENTIFIER_RATE_LIMIT`); the existing failed-password lock remains a separate control. Identifier keys are HMACed and do not depend on whether the account exists. |
+| Google sign-in | 300 requests per IP and 20 per verified Google identity per minute (`GOOGLE_AUTH_RATE_LIMIT`, `GOOGLE_AUTH_ACCOUNT_RATE_LIMIT`). The identity budget is applied only after the ID token is verified. |
+| Email signup, verification, and password setup | 1,000 requests per IP and 5 per target/account per 15 minutes (`EMAIL_ACTION_IP_RATE_LIMIT`, `EMAIL_ACTION_RATE_LIMIT`). Target identifiers are keyed with a backend-secret HMAC and are never logged. |
 | Attendance writes/scans and event registration | 30 requests per authenticated account per minute (`ATTENDANCE_WRITE_RATE_LIMIT`). |
 | PDF reports and certificate generation/download | 6 requests per authenticated account per minute (`REPORT_GENERATION_RATE_LIMIT`). |
 | Google Drive report uploads | 3 requests per authenticated account per minute plus at most 3 simultaneous uploads per backend instance (`DRIVE_UPLOAD_RATE_LIMIT`, `DRIVE_UPLOAD_CONCURRENCY`). |
 | Administrator PIN verification | 10 requests per authenticated account per 15 minutes (`ADMIN_SETTINGS_PIN_RATE_LIMIT`). |
 | External integration validation | 6 requests per authenticated account per minute (`INTEGRATION_VALIDATION_RATE_LIMIT`). |
 
-The attendance budget allows the app's 10-second live-tracking cadence plus check-in/session actions without letting one account flood write endpoints. General authenticated budgets are account-scoped so students sharing a campus network do not share one low IP quota; the heavier PDF/provider work gets its own lower, dedicated budget.
+Sensitive groups also have a token bucket with a 10-second refill interval (`RATE_LIMIT_BURST_WINDOW_SECONDS`): by default it permits up to 100 requests in a burst per IP and 10 per account or target, capped at the group's primary limit (`RATE_LIMIT_IP_BURST_LIMIT`, `RATE_LIMIT_ACCOUNT_BURST_LIMIT`, `RATE_LIMIT_TARGET_BURST_LIMIT`). This protects fixed-window boundaries without adding reads to every `/api` request. The attendance budget allows the app's 10-second live-tracking cadence plus check-in/session actions without letting one account flood write endpoints. General authenticated budgets are account-scoped so students sharing a campus network do not share one low IP quota; the heavier PDF/provider work gets its own lower, dedicated budget.
 
 Development defaults retain a larger general API budget and less restrictive administrator/integration limits. All applicable limits can be raised or lowered with the variables shown above. A rejected request receives `429 Too Many Requests`, a generic message, and `Retry-After`; the response does not reveal whether an account exists. HTTP access logs and 429/503 monitoring use endpoint groups rather than raw paths, and omit IP addresses, query strings, and request bodies. Structured status logs include the endpoint group, status, role where known, and a session-secret-HMAC consumer tag. They contain no raw IP, account ID, password, or token; aggregate these logs in the deployment's monitoring system to track 429/503 rates and top consumers.
 

@@ -15,6 +15,7 @@ import { useAuth } from '../context/AuthContext';
 import { AuthService } from '../data/authService';
 import { eventApi } from '../data/eventApi';
 import type { GoogleSignInMode } from '../data/eventApi';
+import { useRateLimitCountdown } from '../utils/useRateLimitCountdown';
 import GoogleSignInButton from './GoogleSignInButton';
 
 const Login: React.FC = () => {
@@ -37,6 +38,7 @@ const Login: React.FC = () => {
   const recaptchaWidgetId = useRef<number | null>(null);
   const { login, loginWithGoogle } = useAuth();
   const navigate = useNavigate();
+  const { isCoolingDown, message: rateLimitMessage, startCountdown } = useRateLimitCountdown();
 
   // The client id and single-use nonce both come from the backend so the button
   // cannot be configured with an audience that the server would reject.
@@ -179,6 +181,7 @@ const Login: React.FC = () => {
   }, [navigate]);
 
   const handleGoogleCredential = useCallback(async (credential: string) => {
+    if (isCoolingDown) return;
     setError('');
     setGoogleState('working');
     try {
@@ -201,10 +204,11 @@ const Login: React.FC = () => {
         state: { prefill: result.prefill },
       });
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'We could not complete Google sign-in.');
+      if (startCountdown(caught)) setError('');
+      else setError(caught instanceof Error ? caught.message : 'We could not complete Google sign-in.');
       setGoogleState('idle');
     }
-  }, [goToDashboard, loginWithGoogle, navigate]);
+  }, [goToDashboard, isCoolingDown, loginWithGoogle, navigate, startCountdown]);
 
   const handleGoogleError = useCallback((message: string) => {
     setError(message);
@@ -213,6 +217,7 @@ const Login: React.FC = () => {
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (isCoolingDown) return;
     setError('');
     const normalizedIdentifier = identifier.trim();
     if (!normalizedIdentifier) {
@@ -246,7 +251,8 @@ const Login: React.FC = () => {
       const user = await login(normalizedIdentifier, password, token);
       goToDashboard(user.role);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'We could not complete sign in.');
+      if (startCountdown(caught)) setError('');
+      else setError(caught instanceof Error ? caught.message : 'We could not complete sign in.');
       (window as any).grecaptcha?.reset?.(recaptchaWidgetId.current ?? undefined);
     } finally {
       setIsLoading(false);
@@ -310,13 +316,15 @@ const Login: React.FC = () => {
                   Gmail account? Sign in securely with Google
                 </p>
                 <div className="w-full">
-                  <GoogleSignInButton
-                    clientId={google.clientId}
-                    nonce={google.nonce}
-                    text="signin"
-                    onCredential={handleGoogleCredential}
-                    onError={handleGoogleError}
-                  />
+                  <div className={isCoolingDown ? 'pointer-events-none opacity-50' : ''} aria-disabled={isCoolingDown}>
+                    <GoogleSignInButton
+                      clientId={google.clientId}
+                      nonce={google.nonce}
+                      text="signin"
+                      onCredential={handleGoogleCredential}
+                      onError={handleGoogleError}
+                    />
+                  </div>
                 </div>
                 <p className="w-full text-center text-xs font-medium leading-5 text-slate-600">
                   {googleMode === 'development_test'
@@ -353,9 +361,9 @@ const Login: React.FC = () => {
             <span className="h-px flex-1 bg-slate-200" />
           </div>
 
-          {error && (
+          {(rateLimitMessage || error) && (
             <p role="alert" className="mb-4 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-semibold leading-5 text-rose-700">
-              <AlertCircle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />{error}
+              <AlertCircle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />{rateLimitMessage || error}
             </p>
           )}
           <form className="space-y-5" onSubmit={handleSubmit} noValidate>
@@ -420,8 +428,8 @@ const Login: React.FC = () => {
               </p>
             ) : null}
 
-            <button type="submit" disabled={isLoading} className="auth-light-button">
-              {isLoading ? <><Loader2 size={18} className="animate-spin" aria-hidden="true" /> Signing in...</> : <><LogIn size={18} aria-hidden="true" /> Sign in</>}
+            <button type="submit" disabled={isLoading || isCoolingDown} className="auth-light-button">
+              {isLoading ? <><Loader2 size={18} className="animate-spin" aria-hidden="true" /> Signing in...</> : isCoolingDown ? rateLimitMessage : <><LogIn size={18} aria-hidden="true" /> Sign in</>}
             </button>
           </form>
 

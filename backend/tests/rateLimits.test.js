@@ -6,6 +6,7 @@ import test from 'node:test';
 import {
   createMongoRateLimitStore,
   createRateLimiter,
+  enforceRateLimitIdentity,
   trafficMetricsMiddleware,
 } from '../src/middleware/rateLimits.js';
 import { errorHandler } from '../src/middleware/errors.js';
@@ -21,6 +22,40 @@ function fakeMongoCollection() {
       current.hits += update.$inc.hits;
       buckets.set(_id, current);
       return { ...current };
+    },
+  };
+}
+
+function memoryRateLimitStore() {
+  const windows = new Map();
+  const bursts = new Map();
+  return {
+    async increment(key, windowMs, now) {
+      const window = Math.floor(now / windowMs);
+      const id = `${key}:${window}`;
+      const hits = (windows.get(id) || 0) + 1;
+      windows.set(id, hits);
+      return { hits, resetAt: (window + 1) * windowMs };
+    },
+    async consumeBurst(key, capacity, refillWindowMs, now) {
+      const current = bursts.get(key) || { tokens: capacity, updatedAt: now };
+      const tokens = Math.min(
+        capacity,
+        current.tokens + Math.max(0, now - current.updatedAt) * capacity / refillWindowMs,
+      );
+      const allowed = tokens >= 1;
+      const remaining = allowed ? tokens - 1 : tokens;
+      bursts.set(key, { tokens: remaining, updatedAt: now });
+      return {
+        allowed,
+        remaining,
+        retryAfterSeconds: Math.max(1, Math.ceil((1 - remaining) / (capacity / refillWindowMs) / 1_000)),
+        resetAfterSeconds: Math.max(
+          1,
+          Math.ceil((capacity - remaining)
+            / (capacity / refillWindowMs) / 1_000),
+        ),
+      };
     },
   };
 }
@@ -65,9 +100,12 @@ test('anonymous IP limits ignore spoofed forwarding headers and return a generic
 
   const blocked = await supertest(app).get('/resource').set('X-Forwarded-For', '203.0.113.20');
   assert.equal(blocked.status, 429);
-  assert.deepEqual(blocked.body, { detail: 'Too many requests. Try again shortly.' });
+  assert.equal(blocked.body.detail, 'Too many requests. Try again shortly.');
+  assert.equal(blocked.body.retryAfterSeconds, Number(blocked.headers['retry-after']));
   assert.match(blocked.headers['retry-after'], /^[1-9]\d*$/);
+  assert.equal(blocked.headers['ratelimit-limit'], '1');
   assert.equal(blocked.headers['ratelimit-remaining'], '0');
+  assert.match(blocked.headers['ratelimit-reset'], /^\d+$/);
   assert.equal(JSON.stringify(events).includes('198.51.100.10'), false);
   assert.equal(JSON.stringify(events).includes('203.0.113.20'), false);
   assert.equal(events[0].group, 'test-public');
@@ -137,9 +175,119 @@ test('rate-limit store failures fail closed with 503 and Retry-After', async (t)
   assert.equal(response.status, 503);
   assert.deepEqual(response.body, {
     detail: 'Service temporarily unavailable. Please try again shortly.',
+    retryAfterSeconds: 5,
   });
   assert.equal(response.headers['retry-after'], '5');
   assert.equal(JSON.stringify(response.body).includes('private database details'), false);
+});
+
+test('one shared IP can serve 100 distinct login identifiers while one identifier stays capped across IPs', async () => {
+  let now = 60_000;
+  const limiter = createRateLimiter({
+    group: 'login-shared-network-test',
+    windowMs: 60_000,
+    limit: (_request, identity) => (identity.type === 'target' ? 20 : 300),
+    burstCapacity: (_request, identity, limit) => (identity.type === 'target' ? limit : 100),
+    burstWindowMs: 10_000,
+    clock: () => now,
+    identities: (request) => [
+      { type: 'ip', value: request.ip, role: 'anonymous' },
+      { type: 'target', value: request.body.identifier.toLowerCase() },
+    ],
+    secret: 'test-session-secret',
+    store: memoryRateLimitStore(),
+  });
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json());
+  app.use(limiter);
+  app.post('/login', (_request, response) => response.sendStatus(204));
+
+  for (let index = 0; index < 100; index += 1) {
+    const response = await supertest(app)
+      .post('/login')
+      .set('X-Forwarded-For', '198.51.100.10')
+      .send({ identifier: `student-${index}` });
+    assert.equal(response.status, 204, `distinct identifier ${index} should be accepted`);
+  }
+
+  now += 60_000;
+  let accepted = 0;
+  let blocked = 0;
+  for (let index = 0; index < 25; index += 1) {
+    const response = await supertest(app)
+      .post('/login')
+      .set('X-Forwarded-For', `203.0.113.${index + 1}`)
+      .send({ identifier: 'same-student' });
+    if (response.status === 204) accepted += 1;
+    else {
+      blocked += 1;
+      assert.equal(response.status, 429);
+    }
+  }
+  assert.equal(accepted, 20);
+  assert.equal(blocked, 5);
+});
+
+test('burst token bucket throttles fixed-window boundary bursts', async () => {
+  let now = 59_900;
+  const app = testApp(createRateLimiter({
+    group: 'boundary-burst',
+    windowMs: 60_000,
+    limit: 3,
+    burstCapacity: 3,
+    burstWindowMs: 10_000,
+    clock: () => now,
+    identities: (request) => [{ type: 'ip', value: request.ip }],
+    secret: 'test-session-secret',
+    store: memoryRateLimitStore(),
+  }));
+
+  for (let index = 0; index < 3; index += 1) {
+    assert.equal((await supertest(app).get('/resource')).status, 200);
+  }
+  now = 60_000;
+  const response = await supertest(app).get('/resource');
+  assert.equal(response.status, 429);
+  assert.equal(response.body.retryAfterSeconds, Number(response.headers['retry-after']));
+  assert.equal(response.headers['ratelimit-limit'], '3');
+  assert.equal(response.headers['ratelimit-remaining'], '0');
+  assert.match(response.headers['ratelimit-reset'], /^\d+$/);
+});
+
+test('verified Google identity budgets are shared across requests and fail closed', async () => {
+  const store = memoryRateLimitStore();
+  const app = express();
+  app.use(trafficMetricsMiddleware);
+  app.get('/google', async (request, response, next) => {
+    try {
+      await enforceRateLimitIdentity(request, {
+        group: 'google-account-test',
+        identity: { type: 'account', role: 'google', value: 'verified-subject' },
+        windowMs: 60_000,
+        limit: 20,
+        store,
+      }, response);
+      response.sendStatus(204);
+    } catch (error) {
+      next(error);
+    }
+  });
+  app.use(errorHandler);
+
+  let allowed;
+  for (let index = 0; index < 20; index += 1) {
+    allowed = await supertest(app).get('/google');
+    assert.equal(allowed.status, 204);
+  }
+  assert.equal(allowed.headers['ratelimit-limit'], '20');
+  assert.equal(allowed.headers['ratelimit-remaining'], '0');
+  const response = await supertest(app).get('/google');
+  assert.equal(response.status, 429);
+  assert.equal(response.body.detail, 'Too many requests. Try again shortly.');
+  assert.equal(response.body.retryAfterSeconds, Number(response.headers['retry-after']));
+  assert.equal(response.headers['ratelimit-limit'], '20');
+  assert.equal(response.headers['ratelimit-remaining'], '0');
 });
 
 test('503 monitoring records endpoint groups without raw paths, query strings, or client IPs', async (t) => {
@@ -176,6 +324,7 @@ test('503 overload errors include Retry-After', async (t) => {
   const response = await supertest(app).get('/resource');
   assert.equal(response.status, 503);
   assert.equal(response.headers['retry-after'], '5');
+  assert.deepEqual(response.body, { detail: 'Temporarily busy.', retryAfterSeconds: 5 });
 });
 
 test('unexpected server errors are logged without message or request data', async (t) => {

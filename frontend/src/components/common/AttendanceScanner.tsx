@@ -6,6 +6,7 @@ import type { AttendanceConfirmation, AttendanceMethod, AttendanceQrPreview, Att
 import { captureLocation, isEventQr, parseEventQr, runWithValidatedLocation, scanRequiresLocation, type LocationFix, type LocationQualityPolicy } from '../../utils/eventQr';
 import { attendanceResultPresentation, attendanceScanFailureMessage, continueScannerAfterLocation, locationAccessPresentation, qrScannerAvailability, shouldShowLocationGate, startTrackingFromRecordedAttendance, submitPreviewedQr } from '../../utils/attendanceScannerFlow';
 import { eventStampLabel } from '../../utils/eventTime';
+import { useRateLimitCountdown } from '../../utils/useRateLimitCountdown';
 
 interface Props {
   events: EventRecord[];
@@ -27,6 +28,7 @@ export default function AttendanceScanner({ events, onClose, onRecorded, onSessi
   const [isProcessing, setIsProcessing] = useState(false);
   const [manualCode, setManualCode] = useState('');
   const [error, setError] = useState('');
+  const { isCoolingDown, message: rateLimitMessage, startCountdown } = useRateLimitCountdown();
   const [pendingQr, setPendingQr] = useState<{ token: string; preview: AttendanceQrPreview } | null>(null);
   /**
    * The server-recorded attendance id for the last successful scan.
@@ -178,7 +180,7 @@ export default function AttendanceScanner({ events, onClose, onRecorded, onSessi
 
   const handleScan = useCallback(async (rawValue: string, source: 'camera' | 'manual' = 'camera') => {
     const value = rawValue.trim();
-    if (!value || processingRef.current) return;
+    if (!value || processingRef.current || isCoolingDown) return;
     processingRef.current = true;
     setIsProcessing(true);
     setError('');
@@ -255,16 +257,17 @@ export default function AttendanceScanner({ events, onClose, onRecorded, onSessi
       });
       completeCheckIn(result);
     } catch (caught) {
-      setError(attendanceScanFailureMessage(caught));
+      if (startCountdown(caught)) setError('');
+      else setError(attendanceScanFailureMessage(caught));
       setIsScanning(false);
     } finally {
       processingRef.current = false;
       setIsProcessing(false);
     }
-  }, [completeCheckIn, selected]);
+  }, [completeCheckIn, isCoolingDown, selected, startCountdown]);
 
   const continueQrWithLocation = useCallback(async () => {
-    if (!pendingQr || processingRef.current) return;
+    if (!pendingQr || processingRef.current || isCoolingDown) return;
     processingRef.current = true;
     setIsProcessing(true);
     setError('');
@@ -298,7 +301,12 @@ export default function AttendanceScanner({ events, onClose, onRecorded, onSessi
       setPendingQr(null);
       completeCheckIn(result);
     } catch (caught) {
-      if (submitting) {
+      if (startCountdown(caught)) {
+        setError('');
+        setLocationStatus('error');
+        setIsScanning(false);
+        if (submitting) setPendingQr(null);
+      } else if (submitting) {
         setPendingQr(null);
         setError(attendanceScanFailureMessage(caught));
       } else {
@@ -310,7 +318,7 @@ export default function AttendanceScanner({ events, onClose, onRecorded, onSessi
       processingRef.current = false;
       setIsProcessing(false);
     }
-  }, [completeCheckIn, pendingQr]);
+  }, [completeCheckIn, isCoolingDown, pendingQr, startCountdown]);
 
   useEffect(() => {
     if (!pendingQr || locationStatus !== 'not-checked' || processingRef.current) return;
@@ -493,14 +501,14 @@ export default function AttendanceScanner({ events, onClose, onRecorded, onSessi
             <form onSubmit={event => { event.preventDefault(); void handleScan(manualCode, 'manual'); }} className="space-y-2">
               <label htmlFor="manual-event-code" className="app-label">Manual fallback</label>
               <div className="flex gap-2">
-                <input id="manual-event-code" value={manualCode} onChange={event => setManualCode(event.target.value)} placeholder="Paste the event QR token or enter your card value" className="app-input min-w-0" disabled={isProcessing || Boolean(pendingQr)} />
-                <button type="submit" className="app-button-primary shrink-0" disabled={isProcessing || Boolean(pendingQr) || !manualCode.trim() || (!selected && !isEventQr(manualCode))}>Submit</button>
+                <input id="manual-event-code" value={manualCode} onChange={event => setManualCode(event.target.value)} placeholder="Paste the event QR token or enter your card value" className="app-input min-w-0" disabled={isProcessing || isCoolingDown || Boolean(pendingQr)} />
+                <button type="submit" className="app-button-primary shrink-0" disabled={isProcessing || isCoolingDown || Boolean(pendingQr) || !manualCode.trim() || (!selected && !isEventQr(manualCode))}>Submit</button>
               </div>
             </form>
           </>
         )}
-        {error && <div role="alert" data-testid="scan-error" className="flex gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700"><XCircle size={19} className="shrink-0" /><div><p className="font-semibold">Attendance was not recorded</p><p className="mt-1 text-xs leading-5">{error}</p></div></div>}
-        <div className="flex gap-3">{(confirmation || error) && <button type="button" onClick={reset} className="app-button-secondary flex-1"><RefreshCcw size={16} /> Scan again</button>}<button type="button" onClick={onClose} className="app-button-secondary flex-1">Close</button></div>
+        {(rateLimitMessage || error) && <div role="alert" data-testid="scan-error" className="flex gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700"><XCircle size={19} className="shrink-0" /><div><p className="font-semibold">Attendance was not recorded</p><p className="mt-1 text-xs leading-5">{rateLimitMessage || error}</p></div></div>}
+        <div className="flex gap-3">{(confirmation || error || rateLimitMessage) && <button type="button" onClick={reset} disabled={isCoolingDown} className="app-button-secondary flex-1 disabled:opacity-50"><RefreshCcw size={16} /> Scan again</button>}<button type="button" onClick={onClose} className="app-button-secondary flex-1">Close</button></div>
       </div>
     </section>
   </div>;

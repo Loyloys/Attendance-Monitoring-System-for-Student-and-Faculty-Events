@@ -15,6 +15,18 @@ import { regenerateSession } from '../utils/session.js';
 import { googleSignInClientIdStatus, googleOAuthStatus } from './systemSettingsService.js';
 import { recordIntegrationValidation } from './integrationValidationService.js';
 import { isApproved } from '../middleware/authentication.js';
+import { enforceRateLimitIdentity } from '../middleware/rateLimits.js';
+
+async function limitVerifiedGoogleIdentity(request, identity, response) {
+  await enforceRateLimitIdentity(request, {
+    group: 'google-auth-account',
+    identity: { type: 'account', role: 'google', value: identity.sub },
+    windowMs: env.loginFailureWindowSeconds * 1_000,
+    limit: env.googleAuthAccountRateLimit,
+    burstCapacity: Math.min(env.googleAuthAccountRateLimit, env.rateLimitAccountBurstLimit),
+    burstWindowMs: env.rateLimitBurstWindowSeconds * 1_000,
+  }, response);
+}
 
 // Google-only accounts may never be given a fabricated password.
 export const GOOGLE_SIGNED_IN = 'signed_in';
@@ -398,12 +410,13 @@ function assertRoleMatchesSelection(accountRole, selectedRole) {
  * complete the profile. An identity whose email collides with an existing account
  * is refused, so accounts are never merged on the strength of an email alone.
  */
-export async function authenticateWithGoogle(request, body) {
+export async function authenticateWithGoogle(request, body, response) {
   const sessionNonce = request.session.googleNonce;
   delete request.session.googleNonce;
 
   await assertGoogleOAuthEnabled();
   const identity = await verifyGoogleCredential(body?.credential, { nonce: sessionNonce });
+  await limitVerifiedGoogleIdentity(request, identity, response);
   // Read for the mismatch message only. It is validated against the known role
   // list, so an invented value is simply ignored.
   const selectedRole = typeof body?.selectedRole === 'string' ? body.selectedRole : null;
@@ -440,7 +453,7 @@ export async function authenticateWithGoogle(request, body) {
  * administrator during approval and is never collected from the applicant.
  * Repeat submissions update the same pending request (safe handling of repeats).
  */
-export async function completeGoogleProfile(request, body) {
+export async function completeGoogleProfile(request, body, response) {
   const oauthSetting = await googleOAuthStatus();
   if (!oauthSetting.available || !oauthSetting.enabled) {
     delete request.session.pendingGoogleIdentity;
@@ -450,6 +463,7 @@ export async function completeGoogleProfile(request, body) {
   if (!identity) {
     throw new ValidationError({ profile: 'Start Google sign-in again before completing your profile.' });
   }
+  await limitVerifiedGoogleIdentity(request, identity, response);
   if (Object.hasOwn(body || {}, 'role') || Object.hasOwn(body || {}, 'approvalStatus') || Object.hasOwn(body || {}, 'isActive')) {
     throw new ValidationError({ role: 'Your role is assigned by an administrator and cannot be chosen here.' });
   }

@@ -255,6 +255,32 @@ describe('Login reCAPTCHA', () => {
     expect(mockLogin).toHaveBeenCalledWith('testuser', 'password123', undefined);
   });
 
+  it('shows a rate-limit countdown and re-enables sign-in when it ends', async () => {
+    vi.useFakeTimers();
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(false));
+    mockLogin.mockRejectedValueOnce(Object.assign(
+      new Error('Too many requests. Try again in 2 seconds.'),
+      { name: 'RateLimitError', status: 429, retryAfterSeconds: 2 },
+    ));
+
+    renderLogin();
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await fillAndSubmit();
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    const submit = screen.getByRole('button', { name: /try again in 2 seconds/i });
+    expect(submit).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent('Too many requests. Try again in 2 seconds.');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.getByRole('alert')).toHaveTextContent('Too many requests. Try again in 1 second.');
+    expect(submit).toBeDisabled();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
+  });
+
   it('uses the frontend site-key fallback when no Admin override is saved', async () => {
     vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', 'frontend-site-key');
     mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true, true, ''));

@@ -36,17 +36,13 @@ const nodeEnvironment = process.env.NODE_ENV || 'development';
 const sessionSecret = process.env.SESSION_SECRET || 'development-only-change-this-session-secret';
 
 const loginFailureLimit = numberValue(process.env.LOGIN_FAILURE_LIMIT, 5);
-// Google sign-in gets its own request budget, configurable so a test run can
-// raise it. The default is unchanged and still derived from the password
-// failure limit, because the two flows have genuinely different risk profiles.
-const googleAuthRateLimit = positiveIntegerValue(
-  process.env.GOOGLE_AUTH_RATE_LIMIT,
-  Math.max(loginFailureLimit * 12, 60),
-);
-const apiRateLimit = positiveIntegerValue(process.env.API_RATE_LIMIT, nodeEnvironment === 'production' ? 300 : 2_000);
+// A campus IP is shared by many people, so public request budgets leave room for
+// a cohort while identifier and verified-account budgets remain strict.
+const googleAuthRateLimit = positiveIntegerValue(process.env.GOOGLE_AUTH_RATE_LIMIT, 300);
+const apiRateLimit = positiveIntegerValue(process.env.API_RATE_LIMIT, nodeEnvironment === 'production' ? 1_200 : 2_000);
 const loginRateLimit = positiveIntegerValue(
   process.env.LOGIN_RATE_LIMIT,
-  nodeEnvironment === 'production' ? 120 : 2_000,
+  nodeEnvironment === 'production' ? 300 : 2_000,
 );
 const emailActionRateLimit = positiveIntegerValue(
   process.env.EMAIL_ACTION_RATE_LIMIT,
@@ -131,6 +127,7 @@ export const env = Object.freeze({
   secureCookies: booleanValue(process.env.SECURE_COOKIES, nodeEnvironment === 'production'),
   loginFailureLimit: loginFailureLimit,
   googleAuthRateLimit,
+  googleAuthAccountRateLimit: positiveIntegerValue(process.env.GOOGLE_AUTH_ACCOUNT_RATE_LIMIT, 20),
   apiRateLimit,
   studentApiRateLimit: positiveIntegerValue(
     process.env.API_STUDENT_RATE_LIMIT,
@@ -147,7 +144,11 @@ export const env = Object.freeze({
   emailActionRateLimit,
   loginRateLimit,
   loginIdentifierRateLimit: positiveIntegerValue(process.env.LOGIN_IDENTIFIER_RATE_LIMIT, 20),
-  emailActionIpRateLimit: positiveIntegerValue(process.env.EMAIL_ACTION_IP_RATE_LIMIT, 120),
+  emailActionIpRateLimit: positiveIntegerValue(process.env.EMAIL_ACTION_IP_RATE_LIMIT, 1_000),
+  rateLimitBurstWindowSeconds: positiveIntegerValue(process.env.RATE_LIMIT_BURST_WINDOW_SECONDS, 10),
+  rateLimitIpBurstLimit: positiveIntegerValue(process.env.RATE_LIMIT_IP_BURST_LIMIT, 100),
+  rateLimitAccountBurstLimit: positiveIntegerValue(process.env.RATE_LIMIT_ACCOUNT_BURST_LIMIT, 10),
+  rateLimitTargetBurstLimit: positiveIntegerValue(process.env.RATE_LIMIT_TARGET_BURST_LIMIT, 10),
   attendanceWriteRateLimit: positiveIntegerValue(process.env.ATTENDANCE_WRITE_RATE_LIMIT, 30),
   reportGenerationRateLimit: positiveIntegerValue(process.env.REPORT_GENERATION_RATE_LIMIT, 6),
   driveUploadRateLimit: positiveIntegerValue(process.env.DRIVE_UPLOAD_RATE_LIMIT, 3),

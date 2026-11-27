@@ -37,6 +37,16 @@ export function errorHandler(error, request, response, next) {
     payload = { detail: error.message, ...error.details };
   }
 
+  if ((status === 429 || status === 503)
+    && Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0) {
+    payload.retryAfterSeconds = retryAfterSeconds;
+  }
+  if (error.rateLimitHeaders && typeof error.rateLimitHeaders === 'object') {
+    for (const [header, value] of Object.entries(error.rateLimitHeaders)) {
+      response.set(header, String(value));
+    }
+  }
+
   // Only a string code is echoed. MongoDB's duplicate-key errors carry a numeric
   // `code`, which must never reach the client.
   if (typeof error.code === 'string') payload.code = error.code;
