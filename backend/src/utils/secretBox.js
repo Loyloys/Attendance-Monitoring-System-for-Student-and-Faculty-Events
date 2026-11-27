@@ -1,12 +1,10 @@
 import crypto from 'node:crypto';
 
 /**
- * AES-256-GCM helper used to store an event QR credential reversibly.
+ * AES-256-GCM helper for reversible application credentials stored at rest.
  *
- * A hash alone can VERIFY a token but cannot recover it, so an Administrator
- * could never re-display the current code after a refresh. This module stores
- * the token encrypted at rest instead, while the plain `tokenHash` stays as the
- * fast constant-time lookup path used during a scan.
+ * A hash alone can verify a credential but cannot recover it. This module
+ * encrypts credentials that must be recovered by the backend.
  *
  * The key comes from the environment only. It is never written to source
  * control, never logged, and never returned by any API.

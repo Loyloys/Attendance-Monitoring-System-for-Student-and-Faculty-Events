@@ -274,6 +274,17 @@ describe('SettingsSection', () => {
     expect(mapPickerCheckbox).toBeChecked();
   });
 
+  it('explains why a Google Calendar reconnect failed when the callback provides a safe reason', async () => {
+    window.history.replaceState({}, '', '/admin/settings?googleCalendar=error&googleCalendarReason=client_configuration');
+
+    await renderSettings();
+
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Confirm the saved Calendar client ID and GOOGLE_CALENDAR_CLIENT_SECRET belong to the same OAuth client.',
+    );
+    expect(window.location.search).toBe('');
+  });
+
   it('opens API Health in an accessible modal and closes with Escape, restoring focus', async () => {
     await renderSettings();
     const trigger = screen.getByRole('button', { name: /API Health/ });
@@ -697,7 +708,7 @@ describe('SettingsSection', () => {
     expect(notice).toHaveClass('bg-amber-50');
   });
 
-  it('resets reCAPTCHA to disabled and frontend site-key defaults', async () => {
+  it('resets reCAPTCHA to disabled and environment key defaults', async () => {
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(screen.getByLabelText('reCAPTCHA site key')).toHaveAttribute('type', 'password');

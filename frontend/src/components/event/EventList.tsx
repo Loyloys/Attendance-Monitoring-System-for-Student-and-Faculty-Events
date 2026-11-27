@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { CalendarDays, Check, Clock3, Hourglass, MapPin, QrCode, Timer, UserCheck } from 'lucide-react';
 import EventQRCode from '../common/EventQRCode';
-import type { EventRecord } from '../../types/eventAttendance';
-import { canShowAttendanceAction, durationLabel, registrationLabel, requiredAttendanceLabel } from '../../utils/eventLabels';
+import type { EventRecord, UserRole } from '../../types/eventAttendance';
+import { canShowAttendanceAction, canShowRegistrationAction, durationLabel, registrationLabel, requiredAttendanceLabel } from '../../utils/eventLabels';
 import { eventDateLabel, eventTimeLabel } from '../../utils/eventTime';
 
 interface Props {
   events: EventRecord[];
+  role: UserRole;
   onRegister: (event: EventRecord) => Promise<void>;
   /**
    * Opens the scanner.
@@ -47,6 +48,7 @@ const sectionTitle = (status: EventRecord['status']) => status === 'completed' ?
 
 export default function EventList({
   events,
+  role,
   onRegister,
   onScan,
   archivedEvents = [],
@@ -71,7 +73,7 @@ export default function EventList({
     return <div className="space-y-6">
       <div className="space-y-4">
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><p className="app-label">Event history</p><h1 className="app-page-title">Events Attended</h1><p className="app-page-subtitle">Events you registered for or attended that have been archived by an administrator. These are read-only records.</p></div></div>
-        {archivedEvents.length === 0 ? <div className="app-card app-empty-state"><Clock3 size={32} className="text-[#CBD5E1]" /><p className="mt-4 font-semibold text-[#334155]">You have no archived events.</p><p className="mt-2 text-sm text-[#64748B]">Events you registered for or attended appear here after an administrator archives them.</p></div> : <div className="grid gap-5 xl:grid-cols-2">{archivedEvents.map(event => renderEventCard(event, async () => { }, async () => { }))}</div>}
+        {archivedEvents.length === 0 ? <div className="app-card app-empty-state"><Clock3 size={32} className="text-[#CBD5E1]" /><p className="mt-4 font-semibold text-[#334155]">You have no archived events.</p><p className="mt-2 text-sm text-[#64748B]">Events you registered for or attended appear here after an administrator archives them.</p></div> : <div className="grid gap-5 xl:grid-cols-2">{archivedEvents.map(event => renderEventCard(event, role, async () => { }, async () => { }))}</div>}
       </div>
     </div>;
   }
@@ -81,13 +83,13 @@ export default function EventList({
     {/* Available events: upcoming and active events only. */}
     <div className="space-y-4">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><p className="app-label">Event directory</p><h1 className="app-page-title">{sectionTitle('upcoming')}</h1><p className="app-page-subtitle">Upcoming and active events you can register for and check in to.</p></div><button type="button" onClick={() => onScan()} className="app-button-primary"><QrCode size={17} /> Scan attendance</button></div>
-      {available.length === 0 ? <div className="app-card app-empty-state"><CalendarDays size={32} className="text-[#CBD5E1]" /><p className="mt-4 font-semibold text-[#334155]">No events are available.</p></div> : <div className="grid gap-5 xl:grid-cols-2">{available.map(event => renderEventCard(event, register, onScan, registrationDisabled || registeringEventId === event.id))}</div>}
+      {available.length === 0 ? <div className="app-card app-empty-state"><CalendarDays size={32} className="text-[#CBD5E1]" /><p className="mt-4 font-semibold text-[#334155]">No events are available.</p></div> : <div className="grid gap-5 xl:grid-cols-2">{available.map(event => renderEventCard(event, role, register, onScan, registrationDisabled || registeringEventId === event.id))}</div>}
     </div>
 
     {/* Completed events: events whose end date and time have already passed. */}
     {completed.length > 0 && <div className="space-y-4">
       <div><p className="app-label">Past events</p><h2 className="app-page-title">{sectionTitle('completed')}</h2><p className="app-page-subtitle">These events have ended and no longer accept check-ins.</p></div>
-      <div className="grid gap-5 xl:grid-cols-2">{completed.map(event => renderEventCard(event, register, onScan, registrationDisabled || registeringEventId === event.id))}</div>
+      <div className="grid gap-5 xl:grid-cols-2">{completed.map(event => renderEventCard(event, role, register, onScan, registrationDisabled || registeringEventId === event.id))}</div>
     </div>}
 
   </div>;
@@ -95,6 +97,7 @@ export default function EventList({
 
 function renderEventCard(
   event: EventRecord,
+  role: UserRole,
   onRegister: (event: EventRecord) => Promise<void>,
   onScan: (eventId?: string) => void,
   registrationDisabled = false,
@@ -124,7 +127,7 @@ function renderEventCard(
           */}
           {event.registration_status === 'registered'
             ? <span className="inline-flex items-center gap-2 rounded-xl border border-emerald-300/20 bg-emerald-300/10 px-3 py-2 text-xs font-semibold text-emerald-100" data-testid="registration-status"><UserCheck size={15} /> Registered</span>
-            : event.registration_required && event.can_register
+            : canShowRegistrationAction(event, role)
               ? <button type="button" onClick={() => onRegister(event)} disabled={registrationDisabled} className="app-button-primary disabled:cursor-not-allowed disabled:opacity-50" data-testid="register-event"><Check size={16} /> {registrationDisabled ? 'Please wait…' : 'Confirm registration'}</button>
               : event.registration_required && event.registration_unavailable_reason
                 ? <span className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800" data-testid="registration-closed-reason">{event.registration_unavailable_reason}</span>
@@ -135,7 +138,7 @@ function renderEventCard(
               window, registration and role rules behind it stay exactly as the
               server computes them, so this button can never offer an action the
               API would refuse. */}
-          {!event.attendance_status && !canShowAttendanceAction(event) && (event.registration_status === 'registered' || !event.registration_required) && <span className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800" data-testid="attendance-not-available">Attendance for this event is not yet available. Please wait until the administrator opens attendance.</span>}
+          {!event.attendance_status && !canShowAttendanceAction(event) && (event.registration_status === 'registered' || !event.registration_required) && <span className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800" data-testid="attendance-not-available">{event.status === 'upcoming' ? <>Attendance opens automatically on {dateLabel(event.check_in_opens_at)} at {timeLabel(event.check_in_opens_at)}.</> : 'Attendance for this event is not yet available. Please wait until the administrator opens attendance.'}</span>}
           {canShowAttendanceAction(event) && <button type="button" onClick={() => onScan(event.id)} className="app-button-primary" data-testid={`scan-${event.id}`}><QrCode size={16} /> Scan attendance for this event</button>}
         </div>
       </article>;

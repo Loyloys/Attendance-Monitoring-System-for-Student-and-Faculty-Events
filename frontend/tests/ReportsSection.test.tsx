@@ -38,10 +38,10 @@ const reportState: AdminState = {
   ],
   events: [
     { id: 'event-winter-id', revision: 0, name: 'Winter Fair', description: '', date: '2026-02-01', start: '10:00', end: '11:00', venue: 'Hall', organizer: 'Admin', origin: 'Admin', audience: 'All', department: 'IT', method: 'QR Code', identifierRange: '', cutoff: '10:15', status: 'Completed', registrationRequired: false, registrationDeadline: null, requiredForAttendance: true, createdAt: null, calendar_url: null, calendar_link_reason: null },
-    { id: 'event-autumn-id', revision: 0, name: 'Autumn Forum', description: '', date: '2026-02-02', start: '10:00', end: '11:00', venue: 'Hall', organizer: 'Admin', origin: 'Admin', audience: 'All', department: 'IT', method: 'QR Code', identifierRange: '', cutoff: '10:15', status: 'Completed', registrationRequired: false, registrationDeadline: null, requiredForAttendance: true, createdAt: null, calendar_url: null, calendar_link_reason: null },
+    { id: 'event-autumn-id', revision: 0, name: 'Autumn Forum', description: '', date: '2026-02-02', start: '10:00', end: '11:00', venue: 'Hall', organizer: 'Admin', origin: 'Admin', audience: 'Student', department: 'IT', method: 'QR Code', identifierRange: '', cutoff: '10:15', status: 'Completed', registrationRequired: false, registrationDeadline: null, requiredForAttendance: true, createdAt: null, calendar_url: null, calendar_link_reason: null },
   ],
   attendance: [
-    { id: 'attendance-1', revision: 0, eventId: 'event-winter-id', personId: 'student-1', name: 'Hanna Badana', role: 'Student', department: 'IT', status: 'Present', source: 'Scan' },
+    { id: 'attendance-1', revision: 0, eventId: 'event-winter-id', personId: 'student-1', name: 'Hanna Badana', role: 'Student', department: 'IT', status: 'Present', scannedAt: '2026-02-01T10:15:00.000Z', source: 'Scan' },
     { id: 'attendance-2', revision: 0, eventId: 'event-autumn-id', personId: 'student-2', name: 'Ben Cruz', role: 'Student', department: 'IT', status: 'Late', source: 'Scan' },
   ],
 };
@@ -111,22 +111,45 @@ describe('ReportsSection', () => {
     expect(screen.getByText('Report.pdf was saved privately to your Google Drive.')).toBeInTheDocument();
   });
 
-  it('searches and sorts report rows while showing event titles instead of IDs', () => {
+  it('searches report rows and shows event titles instead of IDs', () => {
     render(<ReportsSection state={reportState} onNavigate={vi.fn()} />);
 
     expect(screen.getAllByTestId('report-event-name')).toHaveLength(2);
     expect(screen.queryByText('event-winter-id')).not.toBeInTheDocument();
     expect(screen.queryByText('Per-person attendance')).not.toBeInTheDocument();
     expect(screen.queryByRole('columnheader', { name: 'Percentage' })).not.toBeInTheDocument();
-
-    fireEvent.change(screen.getByRole('combobox', { name: 'Sort report rows' }), { target: { value: 'event' } });
+    expect(screen.getByRole('columnheader', { name: 'Department / course' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Attendance date' })).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Sort report rows' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Sort descending/ })).not.toBeInTheDocument();
     expect(screen.getAllByTestId('report-event-name').map(node => node.textContent)).toEqual(['Autumn Forum', 'Winter Fair']);
-    fireEvent.click(screen.getByRole('button', { name: 'Sort descending' }));
-    expect(screen.getAllByTestId('report-event-name').map(node => node.textContent)).toEqual(['Winter Fair', 'Autumn Forum']);
 
     fireEvent.change(screen.getByRole('textbox', { name: 'Search report rows' }), { target: { value: 'Hanna' } });
     expect(screen.getAllByTestId('report-row')).toHaveLength(1);
     expect(screen.getByTestId('report-event-name')).toHaveTextContent('Winter Fair');
+    const reportRow = screen.getByTestId('report-row');
+    expect(reportRow.querySelectorAll('td')[2]).toContainElement(screen.getByTestId('report-department'));
+    expect(screen.getByTestId('report-department')).toHaveTextContent('IT');
+    expect(reportRow.querySelectorAll('td')[3]).toContainElement(screen.getByTestId('report-attendance-date'));
+    expect(screen.getByTestId('report-attendance-date')).toHaveTextContent(new Date('2026-02-01T10:15:00.000Z').toLocaleDateString());
+    expect(reportRow.querySelectorAll('td')[4]).not.toContainElement(screen.getByTestId('report-department'));
+  });
+
+  it('filters report rows by event audience', () => {
+    render(<ReportsSection state={reportState} onNavigate={vi.fn()} />);
+
+    expect(screen.queryByLabelText('Start date')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('End date')).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Filter reports by role' })).not.toBeInTheDocument();
+    const audienceFilter = screen.getByRole('combobox', { name: 'Filter reports by audience' });
+    expect(audienceFilter.querySelector('option[value="All"]')).not.toBeInTheDocument();
+
+    fireEvent.change(audienceFilter, { target: { value: 'Student' } });
+    expect(screen.getAllByTestId('report-row')).toHaveLength(1);
+    expect(screen.getByTestId('report-event-name')).toHaveTextContent('Autumn Forum');
+
+    fireEvent.change(audienceFilter, { target: { value: '' } });
+    expect(screen.getAllByTestId('report-row')).toHaveLength(2);
   });
 
   it('shows compact attendance cards with essential participant details only', () => {

@@ -38,8 +38,16 @@ const {
   beginGoogleAuthorization,
   completeGoogleAuthorization,
   googleAuthorizationPurpose,
+  googleOAuthFailureReason,
   googleOAuthConfiguration,
 } = await import('../src/services/googleOAuthService.js');
+
+test('Google OAuth callback failures are reduced to safe diagnostic categories', () => {
+  assert.equal(googleOAuthFailureReason({ response: { data: { error: 'invalid_client' } } }), 'client_configuration');
+  assert.equal(googleOAuthFailureReason(null, 'redirect_uri_mismatch'), 'redirect_uri_mismatch');
+  assert.equal(googleOAuthFailureReason(new Error('The Google Calendar authorization session is invalid or expired.')), 'session_expired');
+  assert.equal(googleOAuthFailureReason(new Error('provider response includes sensitive details')), 'unknown');
+});
 
 test('Google Sign-in verifies ID tokens against CUSTOM_GOOGLE_CLIENT_ID only', async (t) => {
   t.mock.method(SystemSetting, 'findByIdAndUpdate', async () => ({}));

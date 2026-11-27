@@ -35,6 +35,17 @@ const googleClientIdLabels: Record<GoogleClientIdProvider, string> = {
   drive: 'Google Drive',
   calendar: 'Google Calendar',
 };
+const calendarAuthorizationFailureMessages: Record<string, string> = {
+  access_denied: 'Google authorization was declined or cancelled. Restart reconnect and approve Calendar access.',
+  redirect_uri_mismatch: 'Google rejected the callback URL. Register the exact backend /api/auth/google/calendar/callback/ URL on this OAuth client.',
+  client_configuration: 'Google rejected the OAuth client credentials. Confirm the saved Calendar client ID and GOOGLE_CALENDAR_CLIENT_SECRET belong to the same OAuth client.',
+  session_expired: 'The OAuth session was not found. Start reconnect again in this same browser.',
+  authorization_code: 'Google could not exchange the authorization code. Retry; if it persists, check the callback URL and OAuth client configuration.',
+  refresh_token_missing: 'Google did not return a refresh token. Revoke this app’s access in your Google Account, then reconnect and grant consent.',
+  admin_session: 'Your Admin session ended during authorization. Sign in again, then start reconnect.',
+  provider_rejected: 'Google did not complete authorization. Check the consent-screen setup and Calendar API configuration.',
+  unknown: 'Reconnect failed. Check the backend log for the safe OAuth failure category.',
+};
 function draftValidationKey(provider: IntegrationDraftProvider, draft: IntegrationDraftConfiguration) {
   return `${provider}:${JSON.stringify(draft)}`;
 }
@@ -726,13 +737,16 @@ export default function SettingsSection() {
 
   useEffect(() => {
     if (!settingsUnlocked) return;
-    const result = new URLSearchParams(window.location.search).get('googleCalendar');
+    const params = new URLSearchParams(window.location.search);
+    const result = params.get('googleCalendar');
     if (!result) return;
+    const reason = params.get('googleCalendarReason') || 'unknown';
     setCalendarNotice(result === 'connected'
       ? 'Google Calendar connected successfully. New and edited events will sync to the configured institutional calendar.'
-      : 'Google Calendar authorization could not be completed. Check the Google OAuth configuration and try again.');
+      : calendarAuthorizationFailureMessages[reason] || calendarAuthorizationFailureMessages.unknown);
     const cleanUrl = new URL(window.location.href);
     cleanUrl.searchParams.delete('googleCalendar');
+    cleanUrl.searchParams.delete('googleCalendarReason');
     window.history.replaceState({}, '', cleanUrl);
     void loadCalendar();
   }, [settingsUnlocked, loadCalendar]);
@@ -862,7 +876,7 @@ export default function SettingsSection() {
       const statuses = await validateSavedIntegrations(['recaptcha']);
       const healthSummary = savedIntegrationSummary(statuses);
       if (reset) {
-        setRecaptchaNotice(`reCAPTCHA was reset to defaults. Login verification is disabled and the site key falls back to frontend configuration. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
+        setRecaptchaNotice(`reCAPTCHA was reset to defaults. Login verification is disabled and the site key falls back to frontend configuration; the backend secret remains in RECAPTCHA_SECRET_KEY. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
       } else if (enabled !== wasEnabled) {
         setRecaptchaNotice(enabled
           ? `reCAPTCHA is now required on password login. Users must complete a configured checkbox before signing in. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`
@@ -1497,7 +1511,7 @@ export default function SettingsSection() {
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
       <h2 className="font-bold text-[#10203B]">reCAPTCHA on login</h2>
-      <p className="mt-1 text-sm leading-6 text-[#64748B]">When enabled, users must complete the configured checkbox before password sign-in. The saved Admin site key overrides the frontend environment default. The verification secret remains backend-only and is never shown or accepted here.</p>
+      <p className="mt-1 text-sm leading-6 text-[#64748B]">When enabled, users must complete the configured checkbox before password sign-in. The saved Admin site key overrides the frontend environment default. The matching secret must be configured on the backend as <code>RECAPTCHA_SECRET_KEY</code>; it is never shown or accepted here.</p>
       {recaptchaLoading ? <p role="status" className="mt-4 text-sm text-[#64748B]">Loading settings…</p>
         : <label className="mt-5 flex items-center gap-3">
           <input type="checkbox" checked={recaptchaEnabled} disabled={recaptchaSaving || Boolean(recaptchaError) || ((!recaptchaConfigured || !recaptchaSiteKey.trim()) && !recaptchaEnabled)} onChange={event => void saveRecaptcha(event.target.checked)} aria-label="Enable reCAPTCHA on login" />
@@ -1541,7 +1555,7 @@ export default function SettingsSection() {
         >
           Validation: {draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.status.replaceAll('_', ' ')} — {draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.message}
         </p>}
-        <p className="mt-2 text-xs leading-5 text-[#64748B]">The field is masked. Reset removes the Admin override and restores the frontend environment default. The matching backend secret is never returned to the browser or editable in Settings.</p>
+        <p className="mt-2 text-xs leading-5 text-[#64748B]">The site key is masked in this field. Reset removes the Admin site-key override and restores the frontend environment default. Keep the matching secret in the backend environment as <code>RECAPTCHA_SECRET_KEY</code>.</p>
         <button
           type="button"
           className="mt-3 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"

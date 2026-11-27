@@ -14,7 +14,7 @@ import {
   calendarConnectionStatus,
   completeCalendarAuthorization,
 } from '../services/googleCalendarService.js';
-import { googleAuthorizationPurpose } from '../services/googleOAuthService.js';
+import { googleAuthorizationPurpose, googleOAuthFailureReason } from '../services/googleOAuthService.js';
 import {
   completeGoogleDriveAuthorization,
   googleDriveAuthorizationUrl,
@@ -148,7 +148,11 @@ export async function googleCalendarCallback(request, response) {
   } catch (error) {
     // The callback must not expose provider errors, authorization codes, or
     // encrypted credentials in the browser response.
-    response.redirect(driveAttempt ? googleDriveConnectionUrl('error') : calendarConnectionErrorUrl('error'));
+    const failureReason = googleOAuthFailureReason(error, request.query.error);
+    console.error(`Google ${driveAttempt ? 'Drive' : 'Calendar'} authorization failed (${failureReason}).`);
+    response.redirect(driveAttempt
+      ? googleDriveConnectionUrl('error')
+      : calendarConnectionErrorUrl('error', failureReason));
   }
 }
 

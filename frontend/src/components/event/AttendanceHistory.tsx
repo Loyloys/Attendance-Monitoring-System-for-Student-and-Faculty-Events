@@ -22,10 +22,10 @@ export default function AttendanceHistory({ data, onDownload }: Props) {
 
 function Status({ status }: { status: 'present' | 'late' | 'absent' | 'pending' }) {
   const styles = {
-    present: 'border-emerald-300/20 bg-emerald-300/10 text-emerald-100',
-    late: 'border-amber-300/20 bg-amber-300/10 text-amber-100',
-    absent: 'border-rose-300/20 bg-rose-300/10 text-rose-100',
-    pending: 'border-slate-300 bg-slate-100 text-slate-600',
+    present: 'border-emerald-300 bg-emerald-100 text-emerald-900',
+    late: 'border-amber-300 bg-amber-100 text-amber-900',
+    absent: 'border-rose-300 bg-rose-100 text-rose-900',
+    pending: 'border-slate-300 bg-slate-100 text-slate-800',
   };
-  return <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider ${styles[status]}`}><CheckCircle2 size={12} />{status}</span>;
+  return <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-bold uppercase tracking-wider ${styles[status]}`}><CheckCircle2 size={12} />{status}</span>;
 }

@@ -139,7 +139,7 @@ export function serializeSession(session, event, now = new Date()) {
 async function assertTrackableEvent(user, event) {
   if (!['student', 'faculty'].includes(user.profile.role)) throw new PermissionError('This action is not available for your role.');
   if (!eventAllows(event, user.profile)) throw new PermissionError('You are not allowed to attend this event.');
-  if (event.registrationRequired && user.profile.role === 'student') {
+  if (event.registrationRequired && ['student', 'faculty'].includes(user.profile.role)) {
     const registration = await EventRegistration.findOne({ eventId: event._id, attendeeId: user._id, status: 'registered' }).lean();
     if (!registration) throw new ValidationError({ registration: 'Register for this event before checking in.' });
   }

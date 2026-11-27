@@ -66,6 +66,23 @@ function adminPayload(overrides) {
   };
 }
 
+test('admin event responses include the revision needed to edit the event', async () => {
+  await createUser({ username: 'ADM001', role: 'admin' });
+  const { agent: admin } = await login('ADM001');
+
+  const created = await send(admin, 'post', '/api/admin/events/', adminPayload());
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(Number.isSafeInteger(created.body.revision), true);
+
+  const updated = await send(admin, 'patch', `/api/admin/events/${created.body.id}/`, {
+    name: 'Updated registration policy event',
+    revision: created.body.revision,
+  });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  assert.equal(updated.body.name, 'Updated registration policy event');
+  assert.equal(updated.body.revision, created.body.revision + 1);
+});
+
 test('the percentage flag does NOT turn on registration, and registration does not touch it', async () => {
   const faculty = await createUser({ username: 'FAC001', role: 'faculty' });
   await createUser({ username: 'ADM001', role: 'admin' });
@@ -239,7 +256,7 @@ test('a bad registration flag is reported under its own name, not the percentage
   assert.ok(faculty.user);
 });
 
-test('the student payload explains WHY registration is unavailable instead of hiding it', () => {
+test('student and faculty payloads explain registration availability instead of hiding it', () => {
   const now = new Date();
   const base = {
     _id: 'e-reg', name: 'Event', venue: 'Hall', audience: 'student',
@@ -294,13 +311,19 @@ test('the student payload explains WHY registration is unavailable instead of hi
   assert.equal(registered.registration_status, 'registered');
   assert.equal(registered.registration_unavailable_reason, null, 'a registered student has nothing to be told');
 
-  // FACULTY ARE NEVER GATED BY REGISTRATION, so they get no reason either.
+  // Faculty have the same registration requirement as students.
+  const facultyUpcoming = serializeEventContext(
+    { ...base, registrationRequired: true, startsAt: new Date(now.getTime() + 86_400_000), endsAt: new Date(now.getTime() + 90_000_000) },
+    { userRole: 'faculty', eventAllows: true, status: 'upcoming' },
+  );
+  assert.equal(facultyUpcoming.can_register, true);
+  assert.equal(facultyUpcoming.can_check_in, false, 'faculty must register before checking in');
   const facultyView = serializeEventContext({ ...base, registrationRequired: true }, { userRole: 'faculty', eventAllows: true, status: 'ongoing' });
-  assert.equal(facultyView.registration_unavailable_reason, null);
-  assert.equal(facultyView.can_check_in, true, 'registration gates students, not faculty');
+  assert.match(facultyView.registration_unavailable_reason, /already started/i);
+  assert.equal(facultyView.can_check_in, false, 'faculty cannot bypass required registration');
 });
 
-test('registration blocks a student only while it is genuinely required', async () => {
+test('required registration blocks students and faculty until they register', async () => {
   const faculty = await createUser({ username: 'FAC001', role: 'faculty' });
   const student = await createUser({ username: 'STU001', role: 'student' });
   const open = await createEvent(faculty.user, { registrationRequired: true });
@@ -328,12 +351,32 @@ test('registration blocks a student only while it is genuinely required', async 
   assert.equal(registrationAttempt.status, 400);
   assert.match(registrationAttempt.body.event, /closed/i);
 
-  // A FACULTY member is never blocked by a student registration rule.
   await createUser({ username: 'FAC002', role: 'faculty' });
   const { agent: facultyAgent } = await login('FAC002');
   const facultyScan = await send(facultyAgent, 'post', '/api/attendance/scan/', {
     token: `COT-EVENT:${open._id}:${secret}`, method: 'qr', location: atVenue(),
   });
-  assert.equal(facultyScan.status, 201, JSON.stringify(facultyScan.body));
+  assert.equal(facultyScan.status, 400);
+  assert.equal(facultyScan.body.registration, 'Register for this event before checking in.');
+
+  const now = Date.now();
+  const upcoming = await createEvent(faculty.user, {
+    name: 'Faculty registration required',
+    audience: 'faculty',
+    registrationRequired: true,
+    startsAt: new Date(now + 60 * 60_000),
+    endsAt: new Date(now + 120 * 60_000),
+    checkInOpensAt: new Date(now - 30 * 60_000),
+    checkInClosesAt: new Date(now + 60 * 60_000),
+    lateCutoff: new Date(now + 75 * 60_000),
+  });
+  const registration = await send(facultyAgent, 'post', `/api/events/${upcoming._id}/registrations/`);
+  assert.equal(registration.status, 200, JSON.stringify(registration.body));
+  assert.equal(registration.body.registered, true);
+
+  const facultyEvents = await send(facultyAgent, 'get', '/api/events/');
+  const registeredEvent = facultyEvents.body.find(event => event.id === upcoming._id);
+  assert.equal(registeredEvent.registration_status, 'registered');
+  assert.equal(registeredEvent.can_check_in, true, 'faculty can check in after registering');
   assert.ok(student.user);
 });

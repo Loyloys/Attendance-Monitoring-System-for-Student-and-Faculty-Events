@@ -26,9 +26,14 @@ export async function authenticate(request, body) {
   // reCAPTCHA is enforced only when an Administrator has enabled it in Settings.
   const captchaSetting = await recaptchaStatus();
   if (!captchaSetting.available) {
+    console.warn('[reCAPTCHA] Password login blocked: settings_unavailable.');
     throw new AppError(503, 'Could not confirm the reCAPTCHA setting. Please try again.');
   }
   if (captchaSetting.enabled) {
+    if (!captchaSetting.configured) {
+      console.warn('[reCAPTCHA] Password login blocked: backend_secret_missing.');
+      throw new AppError(503, 'reCAPTCHA is not configured on the server. Please contact an administrator.');
+    }
     if (!recaptchaToken) {
       throw new ValidationError({ detail: 'Please complete the reCAPTCHA before signing in.' });
     }
@@ -198,57 +203,121 @@ export async function verifyRecaptchaToken(
   { fetchProvider = globalThis.fetch, recordValidation = recordIntegrationValidation } = {},
 ) {
   const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
-  if (!secretKey) throw new AppError(503, 'reCAPTCHA is not configured on the server.');
+  if (!secretKey) {
+    console.warn('[reCAPTCHA] Verification failed: backend_secret_missing.');
+    throw new AppError(503, 'reCAPTCHA is not configured on the server. Please contact an administrator.');
+  }
+  const recordConnectionFailure = () => recordValidation('recaptcha', {
+    status: 'CONNECTION_ERROR',
+    configured: true,
+    message: 'Google reCAPTCHA could not be reached to verify the login token.',
+    troubleshooting: 'Check outbound network access, DNS, firewall rules, and Google service availability.',
+  });
+  let response;
   try {
-    const response = await fetchProvider('https://www.google.com/recaptcha/api/siteverify', {
+    response = await fetchProvider('https://www.google.com/recaptcha/api/siteverify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: `secret=${encodeURIComponent(secretKey)}&response=${encodeURIComponent(token)}`,
       signal: AbortSignal.timeout(8_000),
     });
-    if (!response.ok) {
-      await recordValidation('recaptcha', {
-        status: 'CONNECTION_ERROR',
-        configured: true,
-        message: 'Google reCAPTCHA could not be reached to verify the login token.',
-        troubleshooting: 'Check outbound network access, DNS, firewall rules, and Google service availability.',
-      });
-      throw new AppError(503, 'Google reCAPTCHA could not be reached. Please try again.');
-    }
-    const result = await response.json();
-    if (!result.success) {
-      const errorCodes = Array.isArray(result['error-codes']) ? result['error-codes'] : [];
-      if (errorCodes.includes('invalid-input-secret') || errorCodes.includes('bad-request')) {
-        await recordValidation('recaptcha', {
-          status: 'INVALID',
-          configured: true,
-          message: 'Google rejected the configured reCAPTCHA secret key.',
-          troubleshooting: 'Check RECAPTCHA_SECRET_KEY and confirm it belongs to the configured site key.',
-        });
-      } else if (errorCodes.includes('missing-input-secret')) {
-        await recordValidation('recaptcha', {
-          status: 'NOT_CONFIGURED',
-          configured: false,
-          message: 'The backend reCAPTCHA secret key is missing.',
-          troubleshooting: 'Set RECAPTCHA_SECRET_KEY on the backend.',
-        });
-      }
-      throw new ValidationError({ detail: 'reCAPTCHA verification failed. Please try again.' });
-    }
-    await recordValidation('recaptcha', {
-      status: 'VALID',
-      configured: true,
-      message: 'Google verified a real user-submitted reCAPTCHA token.',
-      troubleshooting: 'No action required.',
-    });
   } catch (error) {
-    if (error instanceof AppError) throw error;
-    await recordValidation('recaptcha', {
-      status: 'CONNECTION_ERROR',
-      configured: true,
-      message: 'Google reCAPTCHA could not be reached to verify the login token.',
-      troubleshooting: 'Check outbound network access, DNS, firewall rules, and Google service availability.',
-    });
-    throw new AppError(503, 'Google reCAPTCHA could not be reached. Please try again.');
+    const category = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      ? 'provider_timeout'
+      : 'provider_network_error';
+    console.warn(`[reCAPTCHA] Verification failed: ${category}.`);
+    await recordConnectionFailure();
+    throw new AppError(503, 'Google reCAPTCHA verification is temporarily unavailable. Please try again.');
   }
+  if (!response.ok) {
+    const status = Number(response.status) || 0;
+    if (status === 0 || status === 429 || status >= 500) {
+      console.warn(`[reCAPTCHA] Verification failed: provider_http_unavailable (status ${status}).`);
+      await recordConnectionFailure();
+      throw new AppError(503, 'Google reCAPTCHA verification is temporarily unavailable. Please try again.');
+    }
+    console.warn(`[reCAPTCHA] Verification failed: provider_http_rejected_request (status ${status}).`);
+    await recordValidation('recaptcha', {
+      status: 'INVALID',
+      configured: true,
+      message: 'Google rejected the reCAPTCHA verification request.',
+      troubleshooting: 'Check the reCAPTCHA key configuration and backend verification request.',
+    });
+    throw new AppError(503, 'Google rejected the reCAPTCHA verification request. Please contact an administrator.');
+  }
+
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    console.warn('[reCAPTCHA] Verification failed: invalid_provider_response.');
+    await recordConnectionFailure();
+    throw new AppError(503, 'Google reCAPTCHA verification is temporarily unavailable. Please try again.');
+  }
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    console.warn('[reCAPTCHA] Verification failed: invalid_provider_response.');
+    await recordConnectionFailure();
+    throw new AppError(503, 'Google reCAPTCHA verification is temporarily unavailable. Please try again.');
+  }
+
+  if (!result.success) {
+    const errorCodes = Array.isArray(result['error-codes'])
+      ? result['error-codes'].filter(code => typeof code === 'string')
+      : [];
+    if (errorCodes.includes('missing-input-secret')) {
+      console.warn('[reCAPTCHA] Verification failed: provider_reports_missing_secret.');
+      await recordValidation('recaptcha', {
+        status: 'NOT_CONFIGURED',
+        configured: false,
+        message: 'Google reports that the backend reCAPTCHA secret key is missing.',
+        troubleshooting: 'Configure RECAPTCHA_SECRET_KEY on the backend.',
+      });
+      throw new AppError(503, 'reCAPTCHA is not configured correctly. Please contact an administrator.');
+    }
+    if (errorCodes.includes('invalid-input-secret')) {
+      console.warn('[reCAPTCHA] Verification failed: provider_rejected_secret.');
+      await recordValidation('recaptcha', {
+        status: 'INVALID',
+        configured: true,
+        message: 'Google rejected the configured reCAPTCHA secret key.',
+        troubleshooting: 'Confirm RECAPTCHA_SECRET_KEY belongs to the active site key.',
+      });
+      throw new AppError(503, 'reCAPTCHA configuration is invalid. Please contact an administrator.');
+    }
+    if (errorCodes.includes('bad-request')) {
+      console.warn('[reCAPTCHA] Verification failed: provider_rejected_request.');
+      await recordValidation('recaptcha', {
+        status: 'INVALID',
+        configured: true,
+        message: 'Google rejected the reCAPTCHA verification request.',
+        troubleshooting: 'Check the reCAPTCHA key configuration and backend verification request.',
+      });
+      throw new AppError(503, 'reCAPTCHA configuration could not be verified. Please contact an administrator.');
+    }
+    if (errorCodes.includes('timeout-or-duplicate')) {
+      console.warn('[reCAPTCHA] Verification failed: token_expired_or_reused.');
+      throw new ValidationError({ detail: 'Your reCAPTCHA expired or was already used. Please complete it again.' });
+    }
+    if (errorCodes.includes('missing-input-response')) {
+      console.warn('[reCAPTCHA] Verification failed: token_missing_at_provider.');
+      throw new ValidationError({ detail: 'Google did not receive the reCAPTCHA response. Please complete it again.' });
+    }
+    if (errorCodes.includes('invalid-input-response')) {
+      console.warn('[reCAPTCHA] Verification failed: token_rejected.');
+      throw new ValidationError({
+        detail: 'Google could not verify the reCAPTCHA response. Please complete it again. If this continues, an administrator should confirm the active site key matches RECAPTCHA_SECRET_KEY.',
+      });
+    }
+    console.warn('[reCAPTCHA] Verification failed: provider_rejected_token.');
+    throw new ValidationError({
+      detail: 'Google could not verify the reCAPTCHA response. Please complete it again. If this continues, an administrator should check that RECAPTCHA_SECRET_KEY matches the active site key.',
+    });
+  }
+
+  await recordValidation('recaptcha', {
+    status: 'VALID',
+    configured: true,
+    message: 'Google verified a real user-submitted reCAPTCHA token.',
+    troubleshooting: 'No action required.',
+  });
 }

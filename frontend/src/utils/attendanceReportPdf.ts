@@ -4,6 +4,8 @@ export type AttendanceReportPdfRow = {
   personId: string;
   name: string;
   eventId: string;
+  department: string;
+  attendanceDate: string;
   status: string;
 };
 
@@ -56,8 +58,10 @@ function drawTableHeader(pdf: jsPDF, y: number) {
   pdf.setFontSize(8);
   pdf.text('ID', MARGIN + 2, y);
   pdf.text('Name', 42, y);
-  pdf.text('Event', 100, y);
-  pdf.text('Status', 168, y);
+  pdf.text('Event', 80, y);
+  pdf.text('Department', 117, y);
+  pdf.text('Attendance date', 151, y);
+  pdf.text('Status', 178, y);
 }
 
 function drawFooter(pdf: jsPDF, page: number, totalPages: number, generatedAt: Date) {
@@ -101,10 +105,12 @@ export function createAttendanceReportPdf(options: AttendanceReportPdfOptions): 
     pdf.setTextColor(51, 65, 85);
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(8);
-    pdf.text(safeText(row.personId, 24), MARGIN + 2, y);
-    pdf.text(safeText(row.name, 28), 42, y);
-    pdf.text(safeText(row.eventId, 30), 100, y);
-    pdf.text(safeText(row.status, 16), 168, y);
+    pdf.text(safeText(row.personId, 18), MARGIN + 2, y);
+    pdf.text(safeText(row.name, 22), 42, y);
+    pdf.text(safeText(row.eventId, 22), 80, y);
+    pdf.text(safeText(row.department, 19), 117, y);
+    pdf.text(safeText(row.attendanceDate, 14), 151, y);
+    pdf.text(safeText(row.status, 12), 178, y);
     y += ROW_HEIGHT;
   }
 

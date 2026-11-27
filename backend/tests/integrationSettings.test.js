@@ -155,12 +155,13 @@ test('Admin reCAPTCHA site key remains editable and takes precedence over the en
 });
 
 test('Admin Settings rejects reCAPTCHA secret fields', async () => {
+  const submittedSecret = 'not-accepted';
   await assert.rejects(
     updateRecaptchaSettings({
-      body: { enabled: false, secretKey: 'not-accepted' },
+      body: { enabled: false, secretKey: submittedSecret },
       user: {},
     }, {}),
-    (error) => error.status === 400,
+    (error) => error.status === 400 && !error.message.includes(submittedSecret),
   );
 });
 

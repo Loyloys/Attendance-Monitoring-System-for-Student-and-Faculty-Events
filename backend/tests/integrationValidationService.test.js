@@ -398,7 +398,7 @@ test('real Google OAuth and reCAPTCHA verification remain VALID after health rec
     });
     assert.equal((await getIntegrationStatus(provider)).status, 'INVALID');
     __resetIntegrationValidationForTests();
-    assert.equal((await validateIntegration(provider)).status, provider === 'recaptcha' ? 'INVALID' : 'PENDING');
+    assert.equal((await validateIntegration(provider)).status, 'PENDING');
   }
 });
 

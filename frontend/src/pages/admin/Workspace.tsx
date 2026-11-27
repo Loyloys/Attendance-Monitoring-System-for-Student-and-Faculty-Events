@@ -62,11 +62,11 @@ type EventForm = {
   cutoff: string;
   status: AdminEvent['status'];
   /**
-   * Whether Students must register before checking in.
+   * Whether eligible students and faculty must register before checking in.
    *
    * DELIBERATELY NOT THE SAME CONTROL AS `requiredForAttendance`. They were one
    * value behind one checkbox, so an event that merely counted for a percentage
-   * also demanded registration from every Student.
+   * also demanded registration from every attendee.
    */
   registrationRequired: boolean;
   /** Optional deadline. Empty string means "no deadline", sent as null. */
@@ -86,7 +86,7 @@ const emptyUserForm: UserForm = { name: '', username: '', email: '', contact: ''
 const emptyEventForm: EventForm = {
   name: '', description: '', date: '', start: '08:00', end: '16:00', venue: '', organizer: 'College of Technologies',
   audience: 'All', department: 'College of Technologies', method: 'QR Code', cutoff: '08:15', status: 'Approved',
-  // Registration defaults to OFF. It is a restriction on Students, so it is
+  // Registration defaults to OFF. It is a restriction on attendees, so it is
   // opted into deliberately rather than switched on by default - the previous
   // default made every admin-created event demand registration.
   registrationRequired: false,
@@ -171,7 +171,7 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, onDelete, adding, del
   venues: SavedVenue[];
   selectedId: string;
   onApply: (venue: SavedVenue | null) => void;
-  onAdd: (name?: string) => void;
+  onAdd: (name?: string) => Promise<boolean>;
   onDelete: (venue: SavedVenue) => void;
   adding: boolean;
   deleting: boolean;
@@ -184,7 +184,7 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, onDelete, adding, del
   return <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-3 sm:col-span-2">
     <div className="flex flex-wrap items-end gap-3">
       <label className="min-w-[16rem] flex-1">
-        <span className={labelClass}>Search or enter venue name</span>
+        <span className={labelClass}>Enter a venue name</span>
         <input className={inputClass} type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search by saved venue name or type a new name" />
       </label>
       <label className="min-w-[16rem] flex-1">
@@ -195,7 +195,6 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, onDelete, adding, del
           data-testid="saved-venue-select"
           onChange={event => {
             const venue = event.target.value ? venues.find(item => item.id === event.target.value) ?? null : null;
-            if (venue) setQuery(venue.name);
             onApply(venue);
           }}
         >
@@ -205,7 +204,7 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, onDelete, adding, del
           {filteredVenues.map(venue => <option key={venue.id} value={venue.id}>{venue.name}</option>)}
         </select>
       </label>
-      <Button type="button" variant="glass" onClick={() => onAdd(query)} disabled={adding} data-testid="add-venue">
+      <Button type="button" variant="glass" onClick={async () => { if (await onAdd(query)) setQuery(''); }} disabled={adding} data-testid="add-venue">
         {adding ? 'Saving…' : 'Add venue'}
       </Button>
       {selected && <Button type="button" variant="glass" onClick={() => onDelete(selected)} disabled={deleting} data-testid="delete-saved-venue">
@@ -227,7 +226,7 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, onDelete, adding, del
   </div>;
 }
 
-function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, venueSelectedId, setVenueSelectedId, setVenueError, venueError, addingVenue, saveCurrentAsVenue, deletingVenue, deleteVenueMessage, onDeleteVenue, mapPickerEnabled, isEditing }: { form: EventForm; setForm: React.Dispatch<React.SetStateAction<EventForm>>; onSubmit: () => void; onClose: () => void; error: string; saving: boolean; venues: SavedVenue[]; venueSelectedId: string; setVenueSelectedId: (id: string) => void; setVenueError: (message: string) => void; venueError: string; addingVenue: boolean; saveCurrentAsVenue: (name?: string) => void; deletingVenue: boolean; deleteVenueMessage: string; onDeleteVenue: (venue: SavedVenue) => void; mapPickerEnabled: boolean; isEditing: boolean }) {
+function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, venueSelectedId, setVenueSelectedId, setVenueError, venueError, addingVenue, saveCurrentAsVenue, deletingVenue, deleteVenueMessage, onDeleteVenue, mapPickerEnabled, isEditing }: { form: EventForm; setForm: React.Dispatch<React.SetStateAction<EventForm>>; onSubmit: () => void; onClose: () => void; error: string; saving: boolean; venues: SavedVenue[]; venueSelectedId: string; setVenueSelectedId: (id: string) => void; setVenueError: (message: string) => void; venueError: string; addingVenue: boolean; saveCurrentAsVenue: (name?: string) => Promise<boolean>; deletingVenue: boolean; deleteVenueMessage: string; onDeleteVenue: (venue: SavedVenue) => void; mapPickerEnabled: boolean; isEditing: boolean }) {
   const set = <K extends keyof EventForm>(key: K, value: EventForm[K]) => setForm({ ...form, [key]: value });
   const minEventDate = isEditing ? undefined : todayInManila();
   const minRegistrationDeadline = isEditing ? undefined : isoToEventDateTimeInput(new Date().toISOString());
@@ -286,13 +285,13 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
       express "does not need registration" at all.
 
       Each is now labelled for what it actually does, and each is sent under its
-      own key. Registration defaults to OFF because it restricts Students.
+      own key. Registration defaults to OFF because it restricts attendees.
     */}
     <label className="flex items-start gap-3 rounded-xl border border-[#E2E3DF] bg-[#FAF9F5] px-3 py-2.5 text-sm text-[#334155]">
       <input type="checkbox" checked={form.registrationRequired} onChange={event => set('registrationRequired', event.target.checked)} />
       <span>
-        <span className="block font-semibold">Students must register before checking in</span>
-        <span className="block text-xs text-[#64748B]">Off: any eligible student can scan and check in. On: students must register first, and the scan is refused until they have.</span>
+        <span className="block font-semibold">Students and faculty must register before checking in</span>
+        <span className="block text-xs text-[#64748B]">Off: eligible students and faculty can scan and check in. On: they must register first, and the scan is refused until they have.</span>
       </span>
     </label>
     {/* The deadline only means something when registration is required, so it is
@@ -909,18 +908,18 @@ function EventsSection() {
    * geofence needs all three values, so an incomplete one is refused here with
    * the same rule the event write contract uses.
    */
-  const saveCurrentAsVenue = async (typedName?: string) => {
+  const saveCurrentAsVenue = async (typedName?: string): Promise<boolean> => {
     const name = (typedName ?? '').trim();
     const latitude = form.venueLatitude;
     const longitude = form.venueLongitude;
     const radius = form.venueRadiusMeters;
     if (!name) {
       setVenueError('Enter a venue name before saving.');
-      return;
+      return false;
     }
     if (venues.some(venue => venue.name.toLowerCase() === name.toLowerCase())) {
       setVenueError(`A saved venue named “${name}” already exists. Choose a different name.`);
-      return;
+      return false;
     }
     setAddingVenue(true);
     setVenueError('');
@@ -942,8 +941,10 @@ function EventsSection() {
       if (!editing) {
         setForm(current => ({ ...current, ...savedVenueSelection(saved.name) }));
       }
+      return true;
     } catch (caught) {
       setVenueError(caught instanceof Error ? caught.message : 'The venue could not be saved.');
+      return false;
     } finally {
       setAddingVenue(false);
     }
@@ -1105,8 +1106,8 @@ function EventsSection() {
     {qrNotice && <p role="status" data-testid="qr-issuance-notice" className="rounded-xl border border-amber-300/40 bg-amber-300/10 p-3 text-sm text-amber-100">{qrNotice}</p>}
     {calendarNotice && <p role="alert" data-testid="calendar-sync-notice" className="rounded-xl border border-amber-300/40 bg-amber-300/10 p-3 text-sm text-amber-100">{calendarNotice.reason}{calendarNotice.authorizationUrl && <> <a className="underline" href={calendarNotice.authorizationUrl}>Connect Google Calendar</a>.</>}</p>}
     <div className="flex flex-wrap gap-2"><button type="button" onClick={() => setFilter('All')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'All' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>All events</button><button type="button" onClick={() => setFilter('Student organization')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'Student organization' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>Student events</button><button type="button" onClick={() => setFilter('Faculty')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'Faculty' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>Faculty events</button></div>
-    <div className="grid gap-4 lg:grid-cols-2">{visible.map(event => <article key={event.id} className={panelClass + ' p-5'}><div className="flex items-start justify-between gap-4"><div><div className="flex flex-wrap items-center gap-2"><span className="text-[10px] font-bold uppercase tracking-[0.15em] text-[#94A3B8]">{event.id}</span><StatusBadge status={statusTone(event.status)}>{event.status}</StatusBadge></div><h2 className="mt-2 text-lg font-bold text-[#10203B]">{event.name}</h2><p className="mt-1 text-sm leading-6 text-[#10203B]/50">{event.description}</p></div><span className="rounded-xl bg-[#FFF1E6] p-2.5 text-[#C2410C]"><CalendarDays size={19} /></span></div><div className="mt-5 grid grid-cols-2 gap-3 text-sm"><div><p className="text-xs text-[#94A3B8]">Date & time</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.date} · {event.start}–{event.end}</p></div><div><p className="text-xs text-[#94A3B8]">Venue</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.venue}</p></div><div><p className="text-xs text-[#94A3B8]">Attendance</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.method} · {event.identifierRange}</p></div><div><p className="text-xs text-[#94A3B8]">Late cut-off</p><p className="mt-1 font-semibold text-amber-200">{event.cutoff}</p></div></div><div className="mt-5 flex flex-wrap justify-end gap-2 border-t border-[#E2E3DF] pt-4"><Button variant="glass" className="px-3 py-2 text-xs" onClick={() => openEdit(event)}><Edit3 size={14} /> Edit</Button>{event.status !== 'Cancelled' && event.status !== 'Completed' && <Button variant="glass" className="px-3 py-2 text-xs text-rose-200 hover:text-rose-100" onClick={() => cancel(event)}><X size={14} /> Cancel</Button>}{event.status !== 'Cancelled' && <Button variant="glass" className="px-3 py-2 text-xs text-emerald-200 hover:text-emerald-100" onClick={async () => { try { await eventApi.issueEventCertificates(event.id); } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to issue certificates.'); } }}><FileCheck size={14} /> Certificates</Button>}
-{event.status !== 'Cancelled' && <Button variant="glass" className="px-3 py-2 text-xs text-sky-200 hover:text-sky-100" onClick={() => openRegistrants(event)}><Users size={14} /> Registrants</Button>}
+    <div className="grid gap-4 lg:grid-cols-2">{visible.map(event => <article key={event.id} className={panelClass + ' p-5'}><div className="flex items-start justify-between gap-4"><div><div className="flex flex-wrap items-center gap-2"><span className="text-[10px] font-bold uppercase tracking-[0.15em] text-[#94A3B8]">{event.id}</span><StatusBadge status={statusTone(event.status)}>{event.status}</StatusBadge></div><h2 className="mt-2 text-lg font-bold text-[#10203B]">{event.name}</h2><p className="mt-1 text-sm leading-6 text-[#10203B]/50">{event.description}</p></div><span className="rounded-xl bg-[#FFF1E6] p-2.5 text-[#C2410C]"><CalendarDays size={19} /></span></div><div className="mt-5 grid grid-cols-2 gap-3 text-sm"><div><p className="text-xs text-[#94A3B8]">Date & time</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.date} · {event.start}–{event.end}</p></div><div><p className="text-xs text-[#94A3B8]">Venue</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.venue}</p></div><div><p className="text-xs text-[#94A3B8]">Attendance</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.method} · {event.identifierRange}</p></div><div><p className="text-xs text-[#94A3B8]">Late cut-off</p><p className="mt-1 font-semibold text-amber-700">{event.cutoff}</p></div></div><div className="mt-5 flex flex-wrap justify-end gap-2 border-t border-[#E2E3DF] pt-4"><Button variant="glass" className="px-3 py-2 text-xs" onClick={() => openEdit(event)}><Edit3 size={14} /> Edit</Button>{event.status !== 'Cancelled' && event.status !== 'Completed' && <Button variant="glass" className="px-3 py-2 text-xs text-rose-700 hover:text-rose-800" onClick={() => cancel(event)}><X size={14} /> Cancel</Button>}{event.status !== 'Cancelled' && <Button variant="glass" className="px-3 py-2 text-xs text-emerald-700 hover:text-emerald-800" onClick={async () => { try { await eventApi.issueEventCertificates(event.id); } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to issue certificates.'); } }}><FileCheck size={14} /> Certificates</Button>}
+{event.status !== 'Cancelled' && <Button variant="glass" className="px-3 py-2 text-xs text-sky-700 hover:text-sky-800" onClick={() => openRegistrants(event)}><Users size={14} /> Registrants</Button>}
 {!event.archivedAt && event.status !== 'Cancelled' && <Button className="px-4 py-2 text-sm font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300" onClick={() => archive(event)}><Archive size={15} /> Archive</Button>}
 </div>{/* GST006: the QR panel is its own block so it never inherits the button row's flex layout. */}{event.method === 'QR Code' && <EventQrPanel eventId={event.id} eventName={event.name} admin />}</article>)}</div>
     {visible.length === 0 && <EmptyState message="No events match this submission filter." />}
@@ -1262,13 +1263,8 @@ export function AttendanceSection({ events, attendance, users }: { events: Admin
 
 export function ReportsSection({ state, onNavigate }: { state: AdminState; onNavigate: (section: AdminSection) => void }) {
   const [eventId, setEventId] = useState('');
-  const [department, setDepartment] = useState('');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
-  const [role, setRole] = useState<'All' | 'Student' | 'Faculty'>('All');
+  const [audience, setAudience] = useState<EventAudience | ''>('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortBy, setSortBy] = useState<'person' | 'event' | 'status'>('person');
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
   const [preview, setPreview] = useState<{ url: string; blob: Blob; filename: string; title: string; reportType: 'student' | 'faculty' } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
@@ -1276,24 +1272,24 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
   const [driveSaving, setDriveSaving] = useState(false);
   const [driveFeedback, setDriveFeedback] = useState('');
   const [driveFeedbackError, setDriveFeedbackError] = useState(false);
-  const departments = [...new Set(state.users.map(user => user.department).filter(Boolean))];
   const eventNames = new Map(state.events.map(event => [event.id, event.name]));
-  const rows = reportRows({ eventId: eventId || undefined, department: department || undefined, startDate: startDate || undefined, endDate: endDate || undefined, role: role === 'All' ? undefined : role }, state);
+  const eventDates = new Map(state.events.map(event => [event.id, event.date]));
+  const rows = reportRows({ eventId: eventId || undefined, audience: audience || undefined }, state);
   const search = searchQuery.trim().toLowerCase();
   const matchingRows = rows.filter(row => `${row.name} ${row.personId} ${row.department} ${eventNames.get(row.eventId) ?? row.eventId} ${row.status} ${row.role}`.toLowerCase().includes(search));
-  const rowSortValue = (row: typeof rows[number]) => {
-    if (sortBy === 'event') return eventNames.get(row.eventId) ?? row.eventId;
-    if (sortBy === 'status') return row.status;
-    return row.name;
+  const attendanceDate = (row: typeof rows[number]) => {
+    const timestamp = row.checkInAt ?? row.scannedAt;
+    if (timestamp) {
+      const date = new Date(timestamp);
+      if (!Number.isNaN(date.getTime())) return date.toLocaleDateString();
+    }
+    const eventDate = eventDates.get(row.eventId);
+    if (!eventDate) return '-';
+    const date = new Date(`${eventDate}T00:00:00`);
+    return Number.isNaN(date.getTime()) ? eventDate : date.toLocaleDateString();
   };
-  const visibleRows = [...matchingRows].sort((left, right) => {
-    const leftValue = rowSortValue(left);
-    const rightValue = rowSortValue(right);
-    const comparison = typeof leftValue === 'number' && typeof rightValue === 'number'
-      ? leftValue - rightValue
-      : String(leftValue).localeCompare(String(rightValue), undefined, { sensitivity: 'base' });
-    return (sortDirection === 'asc' ? comparison : -comparison) || left.id.localeCompare(right.id);
-  });
+  const visibleRows = [...matchingRows].sort((left, right) =>
+    left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }) || left.id.localeCompare(right.id));
   const counts = {
     present: visibleRows.filter(row => row.status === 'Present').length,
     late: visibleRows.filter(row => row.status === 'Late').length,
@@ -1316,7 +1312,14 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
     setDriveFeedback('');
   };
   const previewPdf = async (targetRole: 'Student' | 'Faculty') => {
-    const targetRows = rows.filter(row => row.role === targetRole);
+    const targetRows = rows.filter(row => row.role === targetRole).map(row => ({
+      personId: row.personId,
+      name: row.name,
+      eventId: row.eventId,
+      department: row.department || '-',
+      attendanceDate: attendanceDate(row),
+      status: row.status,
+    }));
     const targetCounts = { present: targetRows.filter(row => row.status === 'Present').length, late: targetRows.filter(row => row.status === 'Late').length, absent: targetRows.filter(row => row.status === 'Absent').length };
     const filename = `COT_${targetRole.toLowerCase()}_attendance_${eventId || 'report'}.pdf`;
     setPreviewLoading(true);
@@ -1372,7 +1375,7 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
   return <><section className="space-y-5">
     <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
       <div>
-        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Statistics · Event / department / date range</p>
+        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Statistics · Event / department</p>
         <h1 className="mt-2 text-3xl font-black text-[#10203B]">Attendance reports</h1>
         <p className="mt-1 text-sm text-[#64748B]">Generate summaries with Present, Late, Absent, and totals.</p>
       </div>
@@ -1388,30 +1391,14 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
       <Metric label="Records" value={visibleRows.length} tone="blue" icon={FileText} />
     </div>
     <div className={panelClass + ' p-4 sm:p-5'}>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
         <label className="relative min-w-0 2xl:col-span-2">
           <span className="sr-only">Search report rows</span>
           <Search size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#94A3B8]" />
           <input aria-label="Search report rows" className={inputClass + ' pl-10'} value={searchQuery} onChange={event => setSearchQuery(event.target.value)} placeholder="Search person, ID, department, event" />
         </label>
         <select aria-label="Filter reports by event" className={inputClass} value={eventId} onChange={event => setEventId(event.target.value)}><option value="">All events</option>{state.events.map(event => <option key={event.id} value={event.id}>{event.name}</option>)}</select>
-        <select aria-label="Filter reports by department" className={inputClass} value={department} onChange={event => setDepartment(event.target.value)}><option value="">All departments</option>{departments.map(value => <option key={value}>{value}</option>)}</select>
-        <label><span className="sr-only">Start date</span><input aria-label="Start date" type="date" className={inputClass} value={startDate} onChange={event => setStartDate(event.target.value)} /></label>
-        <label><span className="sr-only">End date</span><input aria-label="End date" type="date" className={inputClass} value={endDate} onChange={event => setEndDate(event.target.value)} /></label>
-        <select aria-label="Filter reports by role" className={inputClass} value={role} onChange={event => setRole(event.target.value as typeof role)}><option>All</option><option>Student</option><option>Faculty</option></select>
-      </div>
-      <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 sm:flex sm:shrink-0">
-          <label className="min-w-0">
-            <span className="sr-only">Sort report rows</span>
-            <select aria-label="Sort report rows" className={inputClass} value={sortBy} onChange={event => setSortBy(event.target.value as typeof sortBy)}>
-              <option value="person">Sort: person</option><option value="event">Sort: event</option><option value="status">Sort: status</option>
-            </select>
-          </label>
-          <button type="button" aria-label={`Sort ${sortDirection === 'asc' ? 'descending' : 'ascending'}`} onClick={() => setSortDirection(current => current === 'asc' ? 'desc' : 'asc')} className="min-h-11 rounded-xl border border-[#E2E3DF] px-3 text-xs font-semibold text-[#475569] hover:bg-[#FAF9F5]">
-            {sortDirection === 'asc' ? 'Ascending' : 'Descending'}
-          </button>
-        </div>
+        <select aria-label="Filter reports by audience" className={inputClass} value={audience} onChange={event => setAudience(event.target.value as EventAudience | '')}><option value="">All audiences</option><option>Student</option><option>Faculty</option>{DEPARTMENTS.map(value => <option key={value}>{value}</option>)}</select>
       </div>
     </div>
     <p role="status" aria-live="polite" className="text-xs text-[#64748B]">Showing {visibleRows.length} of {rows.length} matching report rows</p>
@@ -1422,9 +1409,11 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
           : <table role="table" aria-label="Attendance report rows" className="block w-full text-left text-sm 2xl:table">
             <thead role="rowgroup" className="hidden border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B] 2xl:table-header-group">
               <tr role="row">
-                <th role="columnheader" className="w-[30%] px-3 py-4">Person</th>
-                <th role="columnheader" className="w-[32%] px-3 py-4">Event</th>
-                <th role="columnheader" className="w-[38%] px-3 py-4">Status</th>
+                <th role="columnheader" className="w-[22%] px-3 py-4">Person</th>
+                <th role="columnheader" className="w-[28%] px-3 py-4">Event</th>
+                <th role="columnheader" className="w-[18%] px-3 py-4">Department / course</th>
+                <th role="columnheader" className="w-[16%] px-3 py-4">Attendance date</th>
+                <th role="columnheader" className="w-[16%] px-3 py-4">Status</th>
               </tr>
             </thead>
             <tbody role="rowgroup" className="block divide-y divide-[#E2E3DF] 2xl:table-row-group">
@@ -1432,11 +1421,19 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
                 <tr role="row" key={`${row.id}-${row.personId}`} data-testid="report-row" className="mb-3 grid grid-cols-1 gap-3 rounded-xl border border-[#E2E3DF] bg-white p-4 last:mb-0 sm:grid-cols-2 2xl:mb-0 2xl:table-row 2xl:rounded-none 2xl:border-0 2xl:p-0">
                   <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-3 2xl:py-4">
                     <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Person</span>
-                    <div className="min-w-0"><p className="break-words font-semibold text-[#10203B]">{row.name}</p><p className="break-all text-xs text-[#64748B]">{row.personId} · {row.department}</p></div>
+                    <div className="min-w-0"><p className="break-words font-semibold text-[#10203B]">{row.name}</p><p className="break-all text-xs text-[#64748B]">{row.personId}</p></div>
                   </td>
                   <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
                     <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Event</span>
                     <span data-testid="report-event-name" className="break-words text-[#10203B]/75">{eventNames.get(row.eventId) ?? row.eventId}</span>
+                  </td>
+                  <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
+                    <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Department / course</span>
+                    <span data-testid="report-department" className="break-words text-[#10203B]/75">{row.department || '-'}</span>
+                  </td>
+                  <td role="cell" className="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
+                    <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Attendance date</span>
+                    <span data-testid="report-attendance-date" className="break-words text-[#10203B]/75">{attendanceDate(row)}</span>
                   </td>
                   <td role="cell" className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-3 2xl:py-4">
                     <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Status</span>

@@ -295,4 +295,19 @@ describe('Login reCAPTCHA', () => {
     renderLogin();
     await waitFor(() => expect(window.grecaptcha?.render).toHaveBeenCalledOnce());
   });
+
+  it('uses the saved Admin site-key override instead of the frontend fallback', async () => {
+    vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', 'old-frontend-site-key');
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true, true, 'admin-saved-site-key'));
+    window.grecaptcha = {
+      ready: (callback: () => void) => callback(),
+      render: vi.fn((_element: HTMLElement, options: { sitekey: string }) => {
+        expect(options.sitekey).toBe('admin-saved-site-key');
+        return 0;
+      }),
+    };
+
+    renderLogin();
+    await waitFor(() => expect(window.grecaptcha?.render).toHaveBeenCalledOnce());
+  });
 });

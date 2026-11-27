@@ -127,7 +127,7 @@ export interface AdminEvent {
   cutoff: string;
   status: EventStatus;
   /**
-   * Whether Students must register before checking in. Reported under its own
+   * Whether eligible students and faculty must register before checking in. Reported under its own
    * name so the editor can show and edit it as the distinct question it is.
    */
   registrationRequired: boolean;
@@ -398,12 +398,13 @@ export const isAfterCutoff = (event: Pick<AdminEvent, 'cutoff'>, scannedAt: stri
   return time > event.cutoff;
 };
 
-export const reportRows = (filters: { eventId?: string; department?: string; startDate?: string; endDate?: string; role?: 'Student' | 'Faculty' }, target: AdminState = state) => {
+export const reportRows = (filters: { eventId?: string; audience?: EventAudience; department?: string; startDate?: string; endDate?: string; role?: 'Student' | 'Faculty' }, target: AdminState = state) => {
   const eventById = new Map(target.events.map(event => [event.id, event]));
   return target.attendance.filter(record => {
     const event = eventById.get(record.eventId);
     if (!event) return false;
     return (!filters.eventId || record.eventId === filters.eventId)
+      && (!filters.audience || event.audience === filters.audience)
       && (!filters.department || record.department === filters.department)
       && (!filters.role || record.role === filters.role)
       && (!filters.startDate || event.date >= filters.startDate)

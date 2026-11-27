@@ -254,8 +254,10 @@ export async function syncEventToCalendar(event, organizer, request) {
   }
 }
 
-export function calendarConnectionErrorUrl(status) {
-  return publicRedirectTarget(status);
+export function calendarConnectionErrorUrl(status, failureReason) {
+  const target = new URL(publicRedirectTarget(status));
+  if (failureReason) target.searchParams.set('googleCalendarReason', failureReason);
+  return target.toString();
 }
 
 export function __calendarPayloadForTest(event) {

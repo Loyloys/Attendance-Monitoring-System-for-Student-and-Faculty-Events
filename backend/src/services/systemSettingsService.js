@@ -144,6 +144,9 @@ export async function recaptchaStatus() {
 
 export async function setRecaptchaStatus(enabled, actor, siteKey) {
   if (typeof enabled !== 'boolean') throw new AppError(400, 'enabled must be true or false.');
+  if (siteKey !== undefined && (typeof siteKey !== 'string' || siteKey.length > 512)) {
+    throw new AppError(400, 'A valid reCAPTCHA site key string is required.');
+  }
   if (enabled && typeof siteKey === 'string' && !siteKey.trim()) {
     throw new AppError(400, 'A reCAPTCHA site key is required before enabling reCAPTCHA.');
   }
@@ -153,9 +156,6 @@ export async function setRecaptchaStatus(enabled, actor, siteKey) {
   }
   try {
     if (siteKey !== undefined) {
-      if (typeof siteKey !== 'string' || siteKey.length > 512) {
-        throw new AppError(400, 'A valid reCAPTCHA site key string is required.');
-      }
       if (siteKey.trim()) {
         await SystemSetting.findByIdAndUpdate(
           RECAPTCHA_SITE_KEY_SETTING,
@@ -166,6 +166,7 @@ export async function setRecaptchaStatus(enabled, actor, siteKey) {
         await SystemSetting.deleteOne({ _id: RECAPTCHA_SITE_KEY_SETTING });
       }
     }
+
     await SystemSetting.findByIdAndUpdate(
       RECAPTCHA_SETTING,
       { $set: { value: enabled, updatedAt: new Date(), updatedBy: actor?._id || null } },

@@ -1,4 +1,4 @@
-import type { EventRecord } from '../types/eventAttendance';
+import type { EventRecord, UserRole } from '../types/eventAttendance';
 
 /**
  * Event-card wording, kept apart from the component so it can be unit-tested
@@ -59,6 +59,27 @@ export const registrationLabel = (
 ): string => {
   if (event.registration_status === 'registered') return 'Registered';
   return event.registration_required ? 'Registration required' : 'Registration not required';
+};
+
+export const canShowRegistrationAction = (
+  event: Pick<EventRecord, 'registration_required' | 'registration_status' | 'can_register' | 'registration_deadline' | 'registration_unavailable_reason' | 'status'>,
+  role: UserRole,
+): boolean => {
+  if (role !== 'student' && role !== 'faculty') return false;
+  if (event.registration_status === 'registered') return false;
+  if (event.can_register) return true;
+  // Recover an open registration when an older or inconsistent API response omits eligibility.
+  if (
+    !event.registration_required
+    || event.status !== 'upcoming'
+    || event.registration_unavailable_reason
+  ) return false;
+
+  if (event.registration_deadline) {
+    const deadline = Date.parse(event.registration_deadline);
+    if (!Number.isFinite(deadline) || Date.now() > deadline) return false;
+  }
+  return true;
 };
 
 /**

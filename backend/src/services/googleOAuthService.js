@@ -142,6 +142,29 @@ export async function completeGoogleAuthorization(request, code, state, expected
   return { oauth, tokens, clientId };
 }
 
+const GOOGLE_OAUTH_FAILURE_CODES = new Set([
+  'access_denied',
+  'redirect_uri_mismatch',
+  'invalid_client',
+  'unauthorized_client',
+  'invalid_grant',
+]);
+
+export function googleOAuthFailureReason(error, providerError) {
+  const providerFailure = [providerError, error?.response?.data?.error, error?.code]
+    .find((value) => typeof value === 'string' && GOOGLE_OAUTH_FAILURE_CODES.has(value));
+  if (providerFailure === 'access_denied') return 'access_denied';
+  if (providerFailure === 'redirect_uri_mismatch') return 'redirect_uri_mismatch';
+  if (providerFailure === 'invalid_client' || providerFailure === 'unauthorized_client') return 'client_configuration';
+  if (providerFailure === 'invalid_grant') return 'authorization_code';
+
+  if (/authorization session is invalid or expired/i.test(error?.message || '')) return 'session_expired';
+  if (/did not provide a Calendar refresh credential/i.test(error?.message || '')) return 'refresh_token_missing';
+  if (/Admin session has expired/i.test(error?.message || '')) return 'admin_session';
+  if (/authorization was not completed/i.test(error?.message || '')) return 'provider_rejected';
+  return 'unknown';
+}
+
 export function __setGoogleOAuthClientFactoryForTest(factory) {
   oauthClientFactory = factory;
 }

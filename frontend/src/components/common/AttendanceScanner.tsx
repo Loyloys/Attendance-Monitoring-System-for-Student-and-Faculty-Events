@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Info, Loader2, LocateFixed, MapPin, QrCode, RefreshCcw, ShieldCheck, X, XCircle } from 'lucide-react';
 import QRScanner from './QRScanner';
 import { eventApi } from '../../data/eventApi';
-import type { AttendanceConfirmation, AttendanceMethod, AttendanceQrPreview, AttendanceSession, EventRecord } from '../../types/eventAttendance';
+import type { AttendanceConfirmation, AttendanceMethod, AttendanceQrPreview, AttendanceSession, EventRecord, UserRole } from '../../types/eventAttendance';
 import { captureLocation, isEventQr, parseEventQr, runWithValidatedLocation, scanRequiresLocation, type LocationFix, type LocationQualityPolicy } from '../../utils/eventQr';
 import { attendanceResultPresentation, attendanceScanFailureMessage, continueScannerAfterLocation, locationAccessPresentation, qrScannerAvailability, shouldShowLocationGate, startTrackingFromRecordedAttendance, submitPreviewedQr } from '../../utils/attendanceScannerFlow';
 import { eventStampLabel } from '../../utils/eventTime';
@@ -10,6 +10,7 @@ import { useRateLimitCountdown } from '../../utils/useRateLimitCountdown';
 
 interface Props {
   events: EventRecord[];
+  role: UserRole;
   onClose: () => void;
   onRecorded: (confirmation: AttendanceConfirmation) => Promise<void> | void;
   /** GST006: hands the server session to the Portal, which renders the tracker. */
@@ -18,7 +19,7 @@ interface Props {
   initialEventId?: string;
 }
 
-export default function AttendanceScanner({ events, onClose, onRecorded, onSessionStarted, initialEventId }: Props) {
+export default function AttendanceScanner({ events, role, onClose, onRecorded, onSessionStarted, initialEventId }: Props) {
   const available = events.filter(event => event.can_check_in);
   const scannerAvailability = qrScannerAvailability(available.length);
   const [selectedId, setSelectedId] = useState(
@@ -498,13 +499,15 @@ export default function AttendanceScanner({ events, onClose, onRecorded, onSessi
               />
               {isProcessing && <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 text-white"><Loader2 size={32} className="animate-spin text-blue-300" /><span>QR detected · verifying with server…</span></div>}
             </div>
-            <form onSubmit={event => { event.preventDefault(); void handleScan(manualCode, 'manual'); }} className="space-y-2">
-              <label htmlFor="manual-event-code" className="app-label">Manual fallback</label>
-              <div className="flex gap-2">
-                <input id="manual-event-code" value={manualCode} onChange={event => setManualCode(event.target.value)} placeholder="Paste the event QR token or enter your card value" className="app-input min-w-0" disabled={isProcessing || isCoolingDown || Boolean(pendingQr)} />
-                <button type="submit" className="app-button-primary shrink-0" disabled={isProcessing || isCoolingDown || Boolean(pendingQr) || !manualCode.trim() || (!selected && !isEventQr(manualCode))}>Submit</button>
-              </div>
-            </form>
+            {(role === 'admin') && (
+              <form onSubmit={event => { event.preventDefault(); void handleScan(manualCode, 'manual'); }} className="space-y-2">
+                <label htmlFor="manual-event-code" className="app-label">Manual fallback</label>
+                <div className="flex gap-2">
+                  <input id="manual-event-code" value={manualCode} onChange={event => setManualCode(event.target.value)} placeholder="Paste the event QR token or enter your card value" className="app-input min-w-0" disabled={isProcessing || isCoolingDown || Boolean(pendingQr)} />
+                  <button type="submit" className="app-button-primary shrink-0" disabled={isProcessing || isCoolingDown || Boolean(pendingQr) || !manualCode.trim() || (!selected && !isEventQr(manualCode))}>Submit</button>
+                </div>
+              </form>
+            )}
           </>
         )}
         {(rateLimitMessage || error) && <div role="alert" data-testid="scan-error" className="flex gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700"><XCircle size={19} className="shrink-0" /><div><p className="font-semibold">Attendance was not recorded</p><p className="mt-1 text-xs leading-5">{rateLimitMessage || error}</p></div></div>}

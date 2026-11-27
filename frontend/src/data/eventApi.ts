@@ -193,7 +193,7 @@ export type AdminEventRequest = {
   cutoff: string;
   status: 'published' | 'cancelled';
   /**
-   * Whether students must REGISTER before checking in. Sent and received under
+   * Whether eligible students and faculty must REGISTER before checking in. Sent and received under
    * its own name; it used to be conflated with `requiredForAttendance` below,
    * which made a "counts toward a percentage" checkbox decide registration.
    */

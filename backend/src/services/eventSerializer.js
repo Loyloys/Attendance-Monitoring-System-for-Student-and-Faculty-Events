@@ -107,8 +107,9 @@ export function serializeEventContext(event, context) {
   const registrationStatus = registration?.status === 'registered'
     ? 'registered'
     : event.registrationRequired ? 'required' : 'not_required';
+  const isAttendee = ['student', 'faculty'].includes(context.userRole);
   const registrationOkay = !event.registrationRequired
-    || context.userRole !== 'student'
+    || !isAttendee
     || registration?.status === 'registered';
   const checkInOpen = event.status === 'published'
     && event.checkInOpensAt <= now
@@ -117,7 +118,7 @@ export function serializeEventContext(event, context) {
   /*
    * WHY REGISTRATION IS OR IS NOT AVAILABLE, decided ONCE, here.
    *
-   * The Student card used to render the Register button only when
+   * The attendee card used to render the Register button only when
    * `registration_required && can_register`, so whenever registration was
    * required but NOT currently possible the action was simply INVISIBLE while
    * the card still said "Registration required". For an event that had already
@@ -130,7 +131,7 @@ export function serializeEventContext(event, context) {
    * it. `null` means registration is required and available right now.
    */
   let registrationUnavailableReason = null;
-  if (event.registrationRequired && context.userRole === 'student' && registration?.status !== 'registered') {
+  if (event.registrationRequired && isAttendee && registration?.status !== 'registered') {
     if (status !== 'upcoming') {
       registrationUnavailableReason = 'Registration closed - this event has already started.';
     } else if (event.registrationDeadline && now > event.registrationDeadline) {
@@ -154,7 +155,7 @@ export function serializeEventContext(event, context) {
     registration_required: event.registrationRequired,
     registration_deadline: event.registrationDeadline ? iso(event.registrationDeadline) : null,
     registration_status: registrationStatus,
-    can_register: context.userRole === 'student'
+    can_register: isAttendee
       && event.registrationRequired
       && status === 'upcoming'
       && (!event.registrationDeadline || now <= event.registrationDeadline)
@@ -211,6 +212,7 @@ export function serializeAdminEvent(event, organizerProfile) {
     : event.startsAt > new Date() ? 'Approved' : event.endsAt < new Date() ? 'Completed' : 'Ongoing';
   return {
     id: event._id,
+    revision: Number.isSafeInteger(event.revision) ? event.revision : 0,
     name: event.name,
     description: event.description || '',
     date: localDate(event.startsAt),

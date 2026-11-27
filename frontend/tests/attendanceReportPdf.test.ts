@@ -8,6 +8,8 @@ function rows(count: number) {
     personId: `STU-${index + 1}`,
     name: `Student ${index + 1}`,
     eventId: `event-${index + 1}`,
+    department: 'IT',
+    attendanceDate: '11/27/2026',
     status: index % 3 === 0 ? 'Present' : 'Late',
   }));
 }
@@ -29,6 +31,10 @@ describe('attendance report PDF layout', () => {
     expect(output).toContain('Page 1 of 1');
     expect(output).toContain('Generated:');
     expect(output).toContain('STU-1');
+    expect(output).toContain('Department');
+    expect(output).toContain('Attendance date');
+    expect(output).toContain('IT');
+    expect(output).toContain('11/27/2026');
     expect(pdf.getNumberOfPages()).toBe(1);
   });
 

@@ -241,7 +241,7 @@ export async function previewEventAttendance(user, rawToken, now = new Date()) {
     reason = now < event.checkInOpensAt
       ? 'Check-in for this event has not opened yet.'
       : 'The check-in window for this event is closed.';
-  } else if (event.registrationRequired && user.profile.role === 'student') {
+  } else if (event.registrationRequired && ['student', 'faculty'].includes(user.profile.role)) {
     const registration = await EventRegistration.findOne({
       eventId: event._id,
       attendeeId: user._id,
@@ -295,7 +295,7 @@ export async function recordEventAttendance(user, { token, eventId, identifier, 
   if (method !== 'qr' && !identifierMatchesUser(user, identifier)) {
     throw new PermissionError('The scanned ID does not belong to your account.');
   }
-  if (event.registrationRequired && user.profile.role === 'student') {
+  if (event.registrationRequired && ['student', 'faculty'].includes(user.profile.role)) {
     const registration = await EventRegistration.findOne({ eventId: event._id, attendeeId: user._id, status: 'registered' }).lean();
     if (!registration) throw new ValidationError({ registration: 'Register for this event before checking in.' });
   }
@@ -354,12 +354,12 @@ export async function recordEventAttendance(user, { token, eventId, identifier, 
 }
 
 export async function registerForEvent(user, eventId) {
-  if (user.profile.role !== 'student') throw new PermissionError('This action is not available for your role.');
+  if (!['student', 'faculty'].includes(user.profile.role)) throw new PermissionError('This action is not available for your role.');
   const event = await Event.findOne({
     _id: normalizeEventId(eventId),
     status: 'published',
     archivedAt: null,
-    $or: [{ audience: 'all' }, { audience: 'student' }, { audience: String(user.profile.department || '').toLowerCase() }],
+    $or: [{ audience: 'all' }, { audience: user.profile.role }, { audience: String(user.profile.department || '').toLowerCase() }],
   }).lean();
   if (!event) throw new ValidationError({ event: 'Event not found.' });
   if (!event.registrationRequired) throw new ValidationError({ event: 'This event does not require registration.' });
@@ -400,7 +400,7 @@ export async function registerForEvent(user, eventId) {
 }
 
 export async function cancelRegistration(user, eventId) {
-  if (user.profile.role !== 'student') throw new PermissionError('This action is not available for your role.');
+  if (!['student', 'faculty'].includes(user.profile.role)) throw new PermissionError('This action is not available for your role.');
   const event = await Event.findById(normalizeEventId(eventId)).lean();
   if (!event) throw new ValidationError({ event: 'Event not found.' });
   const registration = await EventRegistration.findOne({ eventId: event._id, attendeeId: user._id, status: 'registered' });
