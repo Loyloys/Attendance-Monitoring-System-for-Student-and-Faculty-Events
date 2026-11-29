@@ -19,7 +19,7 @@ const SignupPending: React.FC = () => {
         <h1 id="pending-title" className="auth-light-title mt-5">Signup request received</h1>
         <p className="auth-light-subtitle">
           {email ? <>We received an account request for <strong>{email}</strong>. </> : null}
-          Your request is pending administrator approval. No account exists yet and you cannot sign in until an administrator reviews the request and assigns your department.
+          Your request is pending administrator approval. No account exists yet and you cannot sign in until an administrator reviews it, confirms your requested department, and assigns your role.
         </p>
         <Link to="/login" className="auth-light-button mt-6">Back to sign in</Link>
       </section>

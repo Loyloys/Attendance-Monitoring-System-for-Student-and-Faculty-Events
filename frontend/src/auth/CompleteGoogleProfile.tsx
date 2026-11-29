@@ -5,15 +5,14 @@ import { AuthService } from '../data/authService';
 import { useAuth } from '../context/AuthContext';
 import type { GooglePrefill } from '../data/eventApi';
 import { useRateLimitCountdown } from '../utils/useRateLimitCountdown';
+import { DEPARTMENTS } from '../utils/departments';
 
 /**
  * Step two of Google signup: this is an ACCOUNT REQUEST, not an account.
  *
- * The applicant provides nothing typed - the verified Google identity below
- * (name and email) is the entire request, taken from the verified ID token on
- * the server. Department/course and the final role are assigned by an
- * administrator during approval; no User exists and no session is granted
- * until then.
+ * The verified Google identity comes from the server-checked ID token. The
+ * applicant requests a department/course; the administrator reviews it and
+ * assigns the final role. No User exists and no session is granted until approval.
  */
 const CompleteGoogleProfile: React.FC = () => {
   const location = useLocation();
@@ -25,6 +24,7 @@ const CompleteGoogleProfile: React.FC = () => {
 
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [department, setDepartment] = useState('');
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -32,9 +32,9 @@ const CompleteGoogleProfile: React.FC = () => {
     setError('');
     setIsLoading(true);
     try {
-      // AD003.3: submitting stores an email-only pending signup request. No User
+      // AD003.3: submitting stores a pending signup request. No User
       // exists yet, so there is no session to refresh and no dashboard to enter.
-      const result = await AuthService.completeGoogleProfile();
+      const result = await AuthService.completeGoogleProfile(department);
       if (result.status === 'signed_in') {
         await refreshSession();
         navigate('/registration-complete', { replace: true });
@@ -60,7 +60,7 @@ const CompleteGoogleProfile: React.FC = () => {
           <img src="/brand/sbo-logo.jpg" alt="College of Technologies Student Body Organization" className="mx-auto mb-4 h-16 w-16 rounded-full bg-white object-contain p-1 shadow-md ring-1 ring-slate-200" />
           <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.2em] text-orange-600">COT Event Attendance</p>
           <h1 id="profile-title" className="auth-light-title">Request an account</h1>
-          <p className="auth-light-subtitle">Submit an account request with your verified Google email. Nothing else is needed.</p>
+          <p className="auth-light-subtitle">Submit an account request with your verified Google email and department or program.</p>
         </div>
 
         <div className="mb-6 flex items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
@@ -76,12 +76,19 @@ const CompleteGoogleProfile: React.FC = () => {
           </div>
         </div>
 
-        <form className="space-y-5" onSubmit={handleSubmit} noValidate>
+        <form className="space-y-5" onSubmit={handleSubmit}>
           <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs font-medium leading-5 text-slate-600">
             This submits an <strong>account request</strong>, not an account. An administrator reviews every request
-            and assigns the department and role. You cannot sign in and no account is created until your request
+            and confirms your requested department and assigns your role. You cannot sign in and no account is created until your request
             is approved.
           </p>
+
+          <label className="block text-sm font-semibold text-slate-700">Department / program
+            <select required value={department} onChange={event => setDepartment(event.target.value)} className="auth-light-input mt-1">
+              <option value="" disabled>Select your department or program</option>
+              {DEPARTMENTS.map(option => <option key={option} value={option}>{option}</option>)}
+            </select>
+          </label>
 
           <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs font-semibold leading-5 text-amber-900">
             <ShieldCheck size={16} className="mt-0.5 shrink-0 text-amber-600" aria-hidden="true" />

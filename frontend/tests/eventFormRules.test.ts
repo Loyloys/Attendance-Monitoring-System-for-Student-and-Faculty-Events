@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  confirmedVenueCoordinates,
   findActiveEventNameDuplicate,
   hasCompleteFreshVenueLocation,
   savedVenueSelection,
 } from '../src/utils/eventFormRules';
 
 describe('saved venue event form rules', () => {
-  it('uses only the saved venue name and clears prior location and fence values', () => {
+  it('reuses only the saved venue name and preserves the event fence settings', () => {
     const savedVenue = {
       name: 'North Hall',
       latitude: 10,
@@ -17,8 +18,6 @@ describe('saved venue event form rules', () => {
     };
     const currentForm = {
       name: 'Orientation',
-      venueLatitude: 1,
-      venueLongitude: 2,
       venueRadiusMeters: 50,
       geofenceType: 'polygon' as const,
       geofencePolygon: [{ latitude: 1, longitude: 2 }],
@@ -27,13 +26,19 @@ describe('saved venue event form rules', () => {
     expect({ ...currentForm, ...savedVenueSelection(savedVenue.name) }).toEqual({
       name: 'Orientation',
       venue: 'North Hall',
-      venueLatitude: undefined,
-      venueLongitude: undefined,
-      venueRadiusMeters: undefined,
-      geofenceType: 'circle',
-      geofencePolygon: [],
+      venueRadiusMeters: 50,
+      geofenceType: 'polygon',
+      geofencePolygon: [{ latitude: 1, longitude: 2 }],
       requiresFreshVenueLocation: true,
       requiredAttendanceMinutes: '45',
+    });
+  });
+
+  it('only provides event coordinates from an explicitly confirmed location', () => {
+    expect(confirmedVenueCoordinates(null)).toEqual({});
+    expect(confirmedVenueCoordinates({ latitude: 14.6, longitude: 121.0 })).toEqual({
+      venueLatitude: 14.6,
+      venueLongitude: 121.0,
     });
   });
 

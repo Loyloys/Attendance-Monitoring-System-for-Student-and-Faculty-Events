@@ -14,7 +14,10 @@ import {
   calendarConnectionStatus,
   completeCalendarAuthorization,
 } from '../services/googleCalendarService.js';
-import { googleAuthorizationPurpose, googleOAuthFailureReason } from '../services/googleOAuthService.js';
+import {
+  googleAuthorizationPurpose,
+  googleOAuthFailureReason,
+} from '../services/googleOAuthService.js';
 import {
   completeGoogleDriveAuthorization,
   googleDriveAuthorizationUrl,
@@ -22,7 +25,7 @@ import {
 } from '../services/googleDriveService.js';
 import { User } from '../models/index.js';
 import { issueCsrfToken, rotateCsrfToken } from '../middleware/csrf.js';
-import { ValidationError } from '../utils/errors.js';
+import { AppError, ValidationError } from '../utils/errors.js';
 import { regenerateSession } from '../utils/session.js';
 import { recordAudit } from '../services/auditService.js';
 import {
@@ -59,7 +62,7 @@ export function emailStatus(request, response) {
 }
 
 export async function emailSignup(request, response) {
-  response.status(202).json(await requestEmailSignup(request.body.email));
+  response.status(202).json(await requestEmailSignup(request.body.email, request.body.department));
 }
 
 export async function emailVerify(request, response) {
@@ -150,15 +153,39 @@ export async function googleCalendarCallback(request, response) {
     // encrypted credentials in the browser response.
     const failureReason = googleOAuthFailureReason(error, request.query.error);
     console.error(`Google ${driveAttempt ? 'Drive' : 'Calendar'} authorization failed (${failureReason}).`);
+    if (failureReason === 'unknown') logGoogleOAuthDiagnostic(error);
     response.redirect(driveAttempt
-      ? googleDriveConnectionUrl('error')
+      ? googleDriveConnectionUrl('error', failureReason)
       : calendarConnectionErrorUrl('error', failureReason));
   }
 }
 
-function googleDriveConnectionUrl(status) {
+function diagnosticCode(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value)
+    ? value
+    : '';
+}
+
+function logGoogleOAuthDiagnostic(error) {
+  const status = Number.isInteger(error?.response?.status)
+    ? error.response.status
+    : Number.isInteger(error?.status) ? error.status : null;
+  const appMessage = error instanceof AppError
+    ? String(error.message).replace(/[\r\n]/g, ' ').slice(0, 200)
+    : '';
+  console.error(`[oauth-diagnostic] ${JSON.stringify({
+    name: diagnosticCode(error?.name),
+    status,
+    code: diagnosticCode(error?.code),
+    providerCode: diagnosticCode(error?.response?.data?.error),
+    appMessage,
+  })}`);
+}
+
+function googleDriveConnectionUrl(status, reason) {
   const target = new URL('/admin/settings', env.publicAppUrl || 'http://localhost:5173');
   target.searchParams.set('googleDrive', status);
+  if (reason) target.searchParams.set('googleDriveReason', reason);
   return target.toString();
 }
 

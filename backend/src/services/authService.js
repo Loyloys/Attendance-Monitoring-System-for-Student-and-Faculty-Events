@@ -5,7 +5,7 @@ import { AppError, ValidationError } from '../utils/errors.js';
 import { clearLoginFailures, loginLockRemainingSeconds, recordLoginFailure } from './loginThrottle.js';
 import { serializeAuthUser } from './userSerializer.js';
 import { isApproved } from '../middleware/authentication.js';
-import { recaptchaStatus } from './systemSettingsService.js';
+import { recaptchaSecret, recaptchaStatus } from './systemSettingsService.js';
 import { recordAudit } from './auditService.js';
 import { recordIntegrationValidation } from './integrationValidationService.js';
 import { assertRevision, saveWithRevision, withOptionalTransaction } from '../utils/optimisticConcurrency.js';
@@ -30,9 +30,9 @@ export async function authenticate(request, body) {
     throw new AppError(503, 'Could not confirm the reCAPTCHA setting. Please try again.');
   }
   if (captchaSetting.enabled) {
-    if (!captchaSetting.configured) {
-      console.warn('[reCAPTCHA] Password login blocked: backend_secret_missing.');
-      throw new AppError(503, 'reCAPTCHA is not configured on the server. Please contact an administrator.');
+    if (!captchaSetting.secretConfigured) {
+      console.warn('[reCAPTCHA] Password login blocked: secret_missing.');
+      throw new AppError(503, 'reCAPTCHA is not configured on the server. Contact an administrator.');
     }
     if (!recaptchaToken) {
       throw new ValidationError({ detail: 'Please complete the reCAPTCHA before signing in.' });
@@ -198,13 +198,17 @@ export async function updateProfile(user, data) {
   return { ...updatedUser, profile: updatedProfile, changedFields };
 }
 
+function sanitizeProviderErrorCode(code) {
+  return code.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'empty_code';
+}
+
 export async function verifyRecaptchaToken(
   token,
   { fetchProvider = globalThis.fetch, recordValidation = recordIntegrationValidation } = {},
 ) {
-  const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
+  const secretKey = await recaptchaSecret();
   if (!secretKey) {
-    console.warn('[reCAPTCHA] Verification failed: backend_secret_missing.');
+    console.warn('[reCAPTCHA] Verification failed: secret_missing.');
     throw new AppError(503, 'reCAPTCHA is not configured on the server. Please contact an administrator.');
   }
   const recordConnectionFailure = () => recordValidation('recaptcha', {
@@ -264,18 +268,28 @@ export async function verifyRecaptchaToken(
     const errorCodes = Array.isArray(result['error-codes'])
       ? result['error-codes'].filter(code => typeof code === 'string')
       : [];
+    if (errorCodes.includes('invalid-keys')) {
+      console.warn('[reCAPTCHA] Verification failed: provider_rejected_keys (invalid-keys).');
+      await recordValidation('recaptcha', {
+        status: 'INVALID',
+        configured: true,
+        message: 'Google rejected the configured reCAPTCHA keys.',
+        troubleshooting: 'Confirm the site key is a reCAPTCHA v2 Checkbox key authorized for the login domain and the saved Admin secret or RECAPTCHA_SECRET_KEY fallback is its matching backend secret.',
+      });
+      throw new AppError(503, 'Google rejected the configured reCAPTCHA keys (invalid-keys). Check the site key and its matching backend secret, then retry.');
+    }
     if (errorCodes.includes('missing-input-secret')) {
-      console.warn('[reCAPTCHA] Verification failed: provider_reports_missing_secret.');
+      console.warn('[reCAPTCHA] Verification failed: provider_reports_missing_secret (missing-input-secret).');
       await recordValidation('recaptcha', {
         status: 'NOT_CONFIGURED',
         configured: false,
         message: 'Google reports that the backend reCAPTCHA secret key is missing.',
-        troubleshooting: 'Configure RECAPTCHA_SECRET_KEY on the backend.',
+        troubleshooting: 'Save a secret in Admin Settings or configure RECAPTCHA_SECRET_KEY on the backend.',
       });
       throw new AppError(503, 'reCAPTCHA is not configured correctly. Please contact an administrator.');
     }
     if (errorCodes.includes('invalid-input-secret')) {
-      console.warn('[reCAPTCHA] Verification failed: provider_rejected_secret.');
+      console.warn('[reCAPTCHA] Verification failed: provider_rejected_secret (invalid-input-secret).');
       await recordValidation('recaptcha', {
         status: 'INVALID',
         configured: true,
@@ -285,32 +299,41 @@ export async function verifyRecaptchaToken(
       throw new AppError(503, 'reCAPTCHA configuration is invalid. Please contact an administrator.');
     }
     if (errorCodes.includes('bad-request')) {
-      console.warn('[reCAPTCHA] Verification failed: provider_rejected_request.');
+      console.warn('[reCAPTCHA] Verification failed: provider_rejected_request (bad-request).');
       await recordValidation('recaptcha', {
         status: 'INVALID',
         configured: true,
-        message: 'Google rejected the reCAPTCHA verification request.',
-        troubleshooting: 'Check the reCAPTCHA key configuration and backend verification request.',
+        message: 'Google rejected the reCAPTCHA verification request as malformed.',
+        troubleshooting: 'Check the backend reCAPTCHA verification request format.',
       });
-      throw new AppError(503, 'reCAPTCHA configuration could not be verified. Please contact an administrator.');
+      throw new AppError(503, 'Google rejected the reCAPTCHA verification request as malformed. Please contact an administrator.');
     }
     if (errorCodes.includes('timeout-or-duplicate')) {
-      console.warn('[reCAPTCHA] Verification failed: token_expired_or_reused.');
+      console.warn('[reCAPTCHA] Verification failed: token_expired_or_reused (timeout-or-duplicate).');
       throw new ValidationError({ detail: 'Your reCAPTCHA expired or was already used. Please complete it again.' });
     }
     if (errorCodes.includes('missing-input-response')) {
-      console.warn('[reCAPTCHA] Verification failed: token_missing_at_provider.');
+      console.warn('[reCAPTCHA] Verification failed: token_missing_at_provider (missing-input-response).');
       throw new ValidationError({ detail: 'Google did not receive the reCAPTCHA response. Please complete it again.' });
     }
     if (errorCodes.includes('invalid-input-response')) {
-      console.warn('[reCAPTCHA] Verification failed: token_rejected.');
+      console.warn('[reCAPTCHA] Verification failed: token_rejected (invalid-input-response).');
       throw new ValidationError({
-        detail: 'Google could not verify the reCAPTCHA response. Please complete it again. If this continues, an administrator should confirm the active site key matches RECAPTCHA_SECRET_KEY.',
+        detail: 'Google rejected this reCAPTCHA response. Please complete a fresh checkbox and try again.',
       });
     }
-    console.warn('[reCAPTCHA] Verification failed: provider_rejected_token.');
+    const providerErrorCode = errorCodes.length
+      ? sanitizeProviderErrorCode(errorCodes[0])
+      : '';
+    if (providerErrorCode) {
+      console.warn(`[reCAPTCHA] Verification failed: provider_rejected_token (unclassified_provider_error_code: ${providerErrorCode}).`);
+    } else {
+      console.warn('[reCAPTCHA] Verification failed: provider_rejected_token (no_provider_error_code).');
+    }
     throw new ValidationError({
-      detail: 'Google could not verify the reCAPTCHA response. Please complete it again. If this continues, an administrator should check that RECAPTCHA_SECRET_KEY matches the active site key.',
+      detail: providerErrorCode
+        ? `Google rejected reCAPTCHA verification with an unrecognized provider code (${providerErrorCode}). Complete a fresh checkbox. If it persists, contact an administrator and provide this code.`
+        : 'Google rejected reCAPTCHA verification without a provider error code. Complete a fresh checkbox and try again. If it persists, contact an administrator.',
     });
   }
 

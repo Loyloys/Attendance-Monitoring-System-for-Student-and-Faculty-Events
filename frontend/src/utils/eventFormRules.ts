@@ -1,23 +1,19 @@
 export type SavedVenueSelection = {
   venue: string;
-  venueLatitude: undefined;
-  venueLongitude: undefined;
-  venueRadiusMeters: undefined;
-  geofenceType: 'circle';
-  geofencePolygon: [];
   requiresFreshVenueLocation: true;
 };
 
 export function savedVenueSelection(name: string): SavedVenueSelection {
   return {
     venue: name,
-    venueLatitude: undefined,
-    venueLongitude: undefined,
-    venueRadiusMeters: undefined,
-    geofenceType: 'circle',
-    geofencePolygon: [],
     requiresFreshVenueLocation: true,
   };
+}
+
+export function confirmedVenueCoordinates(location: { latitude: number; longitude: number } | null) {
+  return location
+    ? { venueLatitude: location.latitude, venueLongitude: location.longitude }
+    : {};
 }
 
 export function hasCompleteFreshVenueLocation(location: {

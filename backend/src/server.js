@@ -3,7 +3,9 @@ import { connectDatabase, disconnectDatabase, ensureDatabaseIndexes } from './co
 import { env } from './config/env.js';
 import { assertManilaOffsetIsStable } from './utils/eventTimeZone.js';
 import { retryMongoStartup } from './utils/mongoStartupRetry.js';
+import { runScheduledTask } from './utils/scheduledTask.js';
 import { archiveExpiredEvents } from './services/eventService.js';
+import { recaptchaStatus } from './services/systemSettingsService.js';
 
 async function start() {
   // Fails loudly if Asia/Manila ever stops being UTC+8, instead of quietly
@@ -14,8 +16,10 @@ async function start() {
     await ensureDatabaseIndexes();
     return createApp();
   });
+  const recaptchaSecretSource = (await recaptchaStatus()).secretSource || env.recaptchaSecretSource;
   const server = app.listen(env.port, process.env.HOST || '127.0.0.1', () => {
     console.log(`University Attendance API listening on port ${env.port}`);
+    console.log(`[reCAPTCHA] Secret source: ${recaptchaSecretSource}.`);
   });
   server.on('error', (error) => {
     if (error.code === 'EADDRINUSE') {
@@ -32,8 +36,10 @@ async function start() {
   // AD025: Auto-archive expired events on startup and every hour thereafter.
   // Idempotent: already-archived events are skipped, not-yet-expired events are
   // left untouched. A single scheduled timer; no duplicate jobs.
-  void archiveExpiredEvents();
-  setInterval(() => void archiveExpiredEvents(), 60 * 60 * 1000).unref();
+  void runScheduledTask('archive_expired_events', archiveExpiredEvents);
+  setInterval(() => {
+    void runScheduledTask('archive_expired_events', archiveExpiredEvents);
+  }, 60 * 60 * 1000).unref();
 
   const shutdown = async (signal) => {
     console.log(`${signal} received; shutting down.`);

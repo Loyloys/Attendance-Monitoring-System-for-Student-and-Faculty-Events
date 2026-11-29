@@ -1,5 +1,6 @@
 import { geofenceFor } from '../utils/domain.js';
 import { manilaDate, manilaTime } from '../utils/eventTimeZone.js';
+import { eventStatusLabel } from '../utils/events.js';
 
 /**
  * ISO-8601 text for a stored timestamp, or null when there is none.
@@ -206,10 +207,8 @@ export function serializeEventContext(event, context) {
   };
 }
 
-export function serializeAdminEvent(event, organizerProfile) {
-  const status = event.status === 'cancelled'
-    ? 'Cancelled'
-    : event.startsAt > new Date() ? 'Approved' : event.endsAt < new Date() ? 'Completed' : 'Ongoing';
+export function serializeAdminEvent(event, organizerProfile, now = new Date()) {
+  const status = eventStatusLabel(event, now);
   return {
     id: event._id,
     revision: Number.isSafeInteger(event.revision) ? event.revision : 0,

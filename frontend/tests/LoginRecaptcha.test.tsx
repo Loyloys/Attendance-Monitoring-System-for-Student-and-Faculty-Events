@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
+import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
@@ -38,11 +39,17 @@ const mockGoogleConfig = eventApi.googleConfig as ReturnType<typeof vi.fn>;
 
 const mockLogin = vi.fn();
 
-function recaptchaStatus(enabled: boolean, configured = true, siteKey = 'test-site-key') {
+function recaptchaStatus(
+  enabled: boolean,
+  configured = true,
+  siteKey = 'test-site-key',
+) {
   return {
     enabled,
     available: true,
     configured,
+    secretConfigured: configured,
+    overridden: Boolean(siteKey),
     siteKey,
   };
 }
@@ -109,6 +116,14 @@ describe('Login reCAPTCHA', () => {
     expect(screen.queryByRole('link', { name: /request one separately/i })).not.toBeInTheDocument();
   });
 
+  it('explains backend and database connectivity when Google sign-in setup fails', async () => {
+    mockGoogleConfig.mockRejectedValue(new Error('Service temporarily unavailable.'));
+
+    renderLogin();
+
+    expect(await screen.findByText(/backend is unavailable or cannot reach its database/i)).toBeInTheDocument();
+  });
+
   it('hides the reCAPTCHA checkbox when disabled', async () => {
     mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(false));
 
@@ -149,7 +164,7 @@ describe('Login reCAPTCHA', () => {
     });
 
     expect(screen.queryByTestId('g-recaptcha')).not.toBeInTheDocument();
-    expect(screen.getByText(/recaptcha is enabled but not fully configured/i)).toBeInTheDocument();
+    expect(screen.getByText(/reCAPTCHA is not fully configured/i)).toBeInTheDocument();
 
     await fillAndSubmit();
     expect(mockLogin).not.toHaveBeenCalled();
@@ -281,6 +296,25 @@ describe('Login reCAPTCHA', () => {
     expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
   });
 
+  it('shows the backend reCAPTCHA configuration message for a non-retryable 503', async () => {
+    const recaptchaError = 'Google rejected the configured reCAPTCHA keys (invalid-keys). Check the site key and its matching backend secret, then retry.';
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true));
+    mockLogin.mockRejectedValueOnce(Object.assign(new Error(recaptchaError), { status: 503 }));
+    window.grecaptcha = {
+      ready: callback => callback(),
+      render: vi.fn(() => 0),
+      getResponse: () => 'fresh-test-token',
+      reset: vi.fn(),
+    };
+
+    renderLogin();
+    await waitFor(() => expect(window.grecaptcha?.render).toHaveBeenCalledOnce());
+    await fillAndSubmit();
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(recaptchaError);
+    expect(screen.queryByText(/service temporarily unavailable/i)).not.toBeInTheDocument();
+  });
+
   it('uses the frontend site-key fallback when no Admin override is saved', async () => {
     vi.stubEnv('VITE_RECAPTCHA_SITE_KEY', 'frontend-site-key');
     mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true, true, ''));
@@ -309,5 +343,27 @@ describe('Login reCAPTCHA', () => {
 
     renderLogin();
     await waitFor(() => expect(window.grecaptcha?.render).toHaveBeenCalledOnce());
+  });
+
+  it('submits a token from the single active site key without a pair selector', async () => {
+    mockRecaptchaSettings.mockResolvedValue(recaptchaStatus(true));
+    window.grecaptcha = {
+      ready: callback => callback(),
+      render: vi.fn((_element, options) => {
+        expect(options.sitekey).toBe('test-site-key');
+        return 0;
+      }),
+      getResponse: () => 'verified-test-token',
+    };
+
+    renderLogin();
+    await waitFor(() => expect(window.grecaptcha?.render).toHaveBeenCalledOnce());
+    expect(screen.queryByRole('radio')).not.toBeInTheDocument();
+    await fillAndSubmit();
+    await waitFor(() => expect(mockLogin).toHaveBeenCalledWith(
+      'testuser',
+      'password123',
+      'verified-test-token',
+    ));
   });
 });

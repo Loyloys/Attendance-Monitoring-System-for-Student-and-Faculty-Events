@@ -326,6 +326,20 @@ test('reCAPTCHA draft validation reports pending until a real challenge verifies
   assert.match(result.message, /real user-submitted CAPTCHA token/);
 });
 
+test('reCAPTCHA draft validation rejects a Google OAuth Client ID as the site key', async () => {
+  SystemSetting.findById = (id) => ({
+    lean: async () => {
+      if (id === RECAPTCHA_SETTING) return { value: false };
+      return null;
+    },
+  });
+  const result = await validateIntegrationDraft('recaptcha', {
+    siteKey: '123456789-test.apps.googleusercontent.com',
+  });
+  assert.equal(result.status, 'INVALID');
+  assert.match(result.message, /OAuth Client ID is not a reCAPTCHA site key/);
+});
+
 test('real Google OAuth and reCAPTCHA verification remain VALID after health rechecks', async () => {
   let legacyOverride = googleClientId;
   let configuredSiteKey = 'test-recaptcha-site-key';
@@ -369,7 +383,7 @@ test('real Google OAuth and reCAPTCHA verification remain VALID after health rec
     } finally {
       Date.now = originalDateNow;
     }
-    assert.equal(afterForcedRecheck.status, 'VALID');
+    assert.equal(afterForcedRecheck.status, 'VALID', `${provider}: ${afterForcedRecheck.message}`);
 
     __resetIntegrationValidationForTests();
     assert.equal((await validateIntegration(provider)).status, 'VALID');
@@ -609,8 +623,8 @@ test('reCAPTCHA remains pending when only its backend secret is known', async ()
 
   assert.equal(status.status, 'PENDING');
   assert.equal(status.configured, false);
-  assert.match(status.message, /no Admin-saved public site key/);
-  assert.match(status.troubleshooting, /real login CAPTCHA challenge/);
+  assert.match(status.message, /No Admin-saved reCAPTCHA site key/);
+  assert.match(status.troubleshooting, /real login challenge/);
   assert.doesNotMatch(JSON.stringify(status), /test-only-recaptcha-secret/);
 });
 

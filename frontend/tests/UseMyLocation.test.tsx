@@ -64,6 +64,7 @@ describe('Admin event form "Use my current location"', () => {
       expect(screen.getByTestId('use-my-location-review')).toBeInTheDocument();
       expect(screen.getByTestId('detected-latitude')).toHaveTextContent('14.6');
       expect(screen.getByTestId('detected-longitude')).toHaveTextContent('121');
+      expect(onApply).not.toHaveBeenCalled();
 
       act(() => { screen.getByTestId('apply-detected-location').click(); });
       expect(onApply).toHaveBeenCalledTimes(1);

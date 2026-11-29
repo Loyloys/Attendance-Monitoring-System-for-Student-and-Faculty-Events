@@ -6,6 +6,7 @@ import { SystemSetting, User } from '../models/index.js';
 import { decryptSecret } from '../utils/secretBox.js';
 import {
   createGoogleOAuthClient,
+  googleOAuthClientSecret,
   googleOAuthConfiguration,
   GOOGLE_CALENDAR_OAUTH_CALLBACK_PATH,
   GOOGLE_DRIVE_OAUTH_CALLBACK_PATH,
@@ -17,6 +18,7 @@ import {
   googleSignInClientIdStatus,
   googleOAuthStatus,
   recaptchaStatus,
+  recaptchaSecret,
   validateFirebaseWebConfig,
 } from './systemSettingsService.js';
 
@@ -38,7 +40,6 @@ const DRIVE_HEALTH_QUERY = 'trashed=false';
 const REAL_FLOW_PROVIDERS = new Set(['google_oauth', 'recaptcha']);
 const FLOW_VERIFICATION_SETTINGS = Object.freeze({
   google_oauth: 'integration_verified_google_oauth',
-  recaptcha: 'integration_verified_recaptcha',
 });
 const PROVIDERS = Object.freeze([
   'google_oauth',
@@ -123,8 +124,8 @@ function validationFailure(error) {
   return new ValidationFailure('UNKNOWN_ERROR', 'The integration could not be verified safely.', 'Review the server configuration and provider status, then retry.');
 }
 
-function safeResult(provider, status, configured, message, troubleshooting) {
-  return { provider, status, configured, message, troubleshooting };
+function safeResult(provider, status, configured, message, troubleshooting, details = {}) {
+  return { provider, status, configured, message, troubleshooting, ...details };
 }
 
 async function flowVerificationFingerprint(provider) {
@@ -135,9 +136,11 @@ async function flowVerificationFingerprint(provider) {
     configuration = [status.clientId];
   } else if (provider === 'recaptcha') {
     const status = await recaptchaStatus();
-    const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
-    if (!status.available || !status.siteKey || !secretKey) return null;
-    configuration = [status.siteKey, secretKey];
+    if (!status.available) return null;
+    const secretKey = await recaptchaSecret();
+    const siteKey = status.siteKey?.trim();
+    if (!secretKey || !siteKey) return null;
+    configuration = [siteKey, secretKey];
   } else {
     return null;
   }
@@ -147,7 +150,7 @@ async function flowVerificationFingerprint(provider) {
 }
 
 async function readFlowVerification(provider) {
-  const settingId = FLOW_VERIFICATION_SETTINGS[provider];
+  const settingId = flowVerificationSetting(provider);
   if (!settingId) return null;
   const fingerprint = await flowVerificationFingerprint(provider);
   if (!fingerprint) return null;
@@ -163,7 +166,7 @@ async function readFlowVerification(provider) {
 }
 
 async function persistFlowVerification(provider, status, checkedAt) {
-  const settingId = FLOW_VERIFICATION_SETTINGS[provider];
+  const settingId = flowVerificationSetting(provider);
   if (!settingId) return null;
   try {
     if (status === 'VALID') {
@@ -324,7 +327,8 @@ async function validateGoogleCalendar(context = {}) {
   } catch {
     throw new ValidationFailure('INVALID', 'The stored Calendar authorization cannot be decrypted.', 'Check EVENT_QR_ENCRYPTION_KEY. If it was rotated, reconnect this administrator account.');
   }
-  const oauth = oauthClientFactory(clientId, env.googleCalendarClientSecret, redirectUri);
+  const clientSecret = await googleOAuthClientSecret('calendar');
+  const oauth = oauthClientFactory(clientId, clientSecret, redirectUri);
   oauth.setCredentials({ refresh_token: refreshToken });
   const accessTokenResult = await timeout(oauth.getAccessToken(), 'Google OAuth did not respond before the validation timeout.');
   const accessToken = typeof accessTokenResult === 'string' ? accessTokenResult : accessTokenResult?.token;
@@ -626,13 +630,28 @@ async function validateRecaptcha(context = {}) {
   if (!status.available) throw new ValidationFailure('CONNECTION_ERROR', 'reCAPTCHA settings could not be read.', 'Check the MongoDB connection and retry.');
   const isDraft = Object.hasOwn(context, 'siteKey');
   const siteKeyValue = isDraft ? context.siteKey : status.siteKey;
+  const secretKey = await recaptchaSecret();
   if (isDraft && (typeof siteKeyValue !== 'string' || siteKeyValue.length > 512)) {
     return safeResult('recaptcha', 'INVALID', false, 'The reCAPTCHA site key must be a string no longer than 512 characters.', 'Enter a valid public reCAPTCHA site key. No configuration was saved.');
   }
   const siteKey = typeof siteKeyValue === 'string' && siteKeyValue.trim();
-  const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
+  if (siteKey && /^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(siteKey)) {
+    return safeResult(
+      'recaptcha',
+      'INVALID',
+      false,
+      'A Google OAuth Client ID is not a reCAPTCHA site key.',
+      'Enter the site key from Google reCAPTCHA settings; OAuth Client IDs and reCAPTCHA keys are not interchangeable.',
+    );
+  }
   if (!secretKey) {
-    return safeResult('recaptcha', 'NOT_CONFIGURED', false, 'reCAPTCHA is missing its backend secret key.', 'Configure RECAPTCHA_SECRET_KEY on the backend.');
+    return safeResult(
+      'recaptcha',
+      'NOT_CONFIGURED',
+      false,
+      'reCAPTCHA is missing its backend secret.',
+      'Save a secret in Admin Settings or configure RECAPTCHA_SECRET_KEY in the backend environment.',
+    );
   }
   if (isDraft && !siteKey) {
     return safeResult('recaptcha', 'NOT_CONFIGURED', false, 'The reCAPTCHA site key is empty.', 'Enter the public site key. A real login challenge is required to verify the key pair.');
@@ -642,8 +661,8 @@ async function validateRecaptcha(context = {}) {
       'recaptcha',
       'PENDING',
       false,
-      'The backend secret is configured, but no Admin-saved public site key is available for health verification.',
-      'Save the public site key in Administrator Settings, then complete a real login CAPTCHA challenge. A key format check or frontend environment fallback alone cannot verify provider access.',
+      'No Admin-saved reCAPTCHA site key is available for health verification; the frontend environment fallback may still be active.',
+      'Use Validate on the active site key or complete a real login challenge. Secret presence alone does not verify the site-key/secret pair.',
     );
   }
   if (isDraft && siteKey.trim() !== status.siteKey.trim()) {
@@ -652,13 +671,19 @@ async function validateRecaptcha(context = {}) {
       'PENDING',
       true,
       'The draft reCAPTCHA site key is present, but its pairing with the backend secret can only be verified with a real user-submitted CAPTCHA token.',
-      'Apply the site key, then complete a real login CAPTCHA challenge to verify the key pair.',
+      'Save the site key and matching Admin secret (or update RECAPTCHA_SECRET_KEY), then complete a real login CAPTCHA challenge.',
     );
   }
   const verifiedAt = await readFlowVerification('recaptcha');
   if (verifiedAt) {
     return withTimes(
-      safeResult('recaptcha', 'VALID', true, 'A real user-submitted reCAPTCHA token was successfully verified.', 'No action required.'),
+      safeResult(
+        'recaptcha',
+        'VALID',
+        true,
+        'The reCAPTCHA site-key/secret pair was verified with a real user-submitted token.',
+        'No action required.',
+      ),
       verifiedAt,
     );
   }
@@ -666,8 +691,8 @@ async function validateRecaptcha(context = {}) {
     'recaptcha',
     'PENDING',
     true,
-    'Site and secret keys are configured; Google verification is performed on each real login token.',
-    'A health check cannot safely prove the secret with a fake token. Submit a real login CAPTCHA token to verify the integration.',
+    'The reCAPTCHA site key and backend secret are present, but their pairing has not been verified.',
+    'Complete a real password login CAPTCHA challenge. Secret presence alone does not prove that the site key and active backend secret match.',
   );
 }
 
@@ -729,6 +754,12 @@ let firebaseAuthFactory = (credentials) => new GoogleAuth({
 
 function cacheKey(provider, context) {
   return `${provider}:${['google_calendar', 'google_drive'].includes(provider) ? String(context.userId || '') : ''}`;
+}
+
+function flowVerificationSetting(provider) {
+  return provider === 'recaptcha'
+    ? 'integration_verified_recaptcha'
+    : FLOW_VERIFICATION_SETTINGS[provider];
 }
 
 function advanceGeneration(key) {
@@ -888,6 +919,14 @@ export async function validateIntegration(provider, context = {}, options = {}) 
     const current = cache.get(key);
     let verifiedByFlow = current?.verifiedByFlow === true;
     let verificationFingerprint = current?.verificationFingerprint || null;
+    if (
+      result.status === 'VALID'
+      && REAL_FLOW_PROVIDERS.has(provider)
+      && await readFlowVerification(provider)
+    ) {
+      verificationFingerprint = await flowVerificationFingerprint(provider);
+      verifiedByFlow = Boolean(verificationFingerprint);
+    }
     if (result.status === 'PENDING' && current?.verifiedByFlow) {
       const fingerprint = await flowVerificationFingerprint(provider);
       if (fingerprint && fingerprint === current.verificationFingerprint) {
@@ -937,21 +976,23 @@ export async function recordIntegrationValidation(provider, {
   validateProvider(provider);
   if (!INTEGRATION_STATUSES.includes(status) || typeof message !== 'string') return;
   const checkedAt = new Date();
+  const flowFingerprint = REAL_FLOW_PROVIDERS.has(provider)
+    ? await persistFlowVerification(provider, status, checkedAt)
+    : null;
   const result = withTimes(
     safeResult(provider, status, configured, message, troubleshooting),
     checkedAt,
   );
   const key = cacheKey(provider, { userId });
   advanceGeneration(key);
-  const verifiedByFlow = REAL_FLOW_PROVIDERS.has(provider) && status === 'VALID';
-  const verificationFingerprint = REAL_FLOW_PROVIDERS.has(provider)
-    ? await persistFlowVerification(provider, status, checkedAt)
-    : null;
+  const verifiedByFlow = REAL_FLOW_PROVIDERS.has(provider)
+    && status === 'VALID'
+    && Boolean(flowFingerprint);
   cache.set(key, {
     result,
     expiresAt: verifiedByFlow ? Number.POSITIVE_INFINITY : checkedAt.getTime() + CACHE_TTL_MS,
     verifiedByFlow,
-    verificationFingerprint,
+    verificationFingerprint: flowFingerprint,
   });
 }
 

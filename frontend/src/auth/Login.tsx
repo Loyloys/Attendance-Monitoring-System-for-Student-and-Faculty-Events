@@ -18,6 +18,14 @@ import type { GoogleSignInMode } from '../data/eventApi';
 import { useRateLimitCountdown } from '../utils/useRateLimitCountdown';
 import GoogleSignInButton from './GoogleSignInButton';
 
+type RecaptchaApi = {
+  ready: (callback: () => void) => void;
+  render: (element: HTMLElement, options: { sitekey: string }) => number;
+  getResponse?: (widgetId?: number) => string;
+  reset?: (widgetId?: number) => void;
+};
+type RecaptchaWindow = Window & { grecaptcha?: RecaptchaApi };
+
 const Login: React.FC = () => {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -33,6 +41,7 @@ const Login: React.FC = () => {
   const [googleMode, setGoogleMode] = useState<GoogleSignInMode>('unavailable');
   const [recaptchaState, setRecaptchaState] = useState<'loading' | 'disabled' | 'enabled' | 'error'>('loading');
   const [recaptchaSiteKey, setRecaptchaSiteKey] = useState('');
+  const [recaptchaConfigured, setRecaptchaConfigured] = useState(false);
   const [recaptchaError, setRecaptchaError] = useState('');
   const recaptchaWidgetRef = useRef<HTMLDivElement>(null);
   const recaptchaWidgetId = useRef<number | null>(null);
@@ -97,19 +106,21 @@ const Login: React.FC = () => {
       .catch(() => {
         if (!active) return;
         setGoogleState('error');
-        setGoogleNotice('Could not check Google sign-in availability because the server did not respond. You can still sign in below with your application password.');
+        setGoogleNotice('Google sign-in could not be prepared because the backend is unavailable or cannot reach its database. Check the backend and MongoDB Atlas connection, then try again.');
       });
     return () => { active = false; };
   }, []);
 
   useEffect(() => {
     if (recaptchaState !== 'enabled') return;
+    if (!recaptchaConfigured || !recaptchaSiteKey) return;
 
+    let active = true;
     const renderWidget = () => {
-      const grecaptcha = (window as any).grecaptcha;
+      const grecaptcha = (window as RecaptchaWindow).grecaptcha;
       if (!grecaptcha?.ready || !grecaptcha.render || !recaptchaWidgetRef.current || recaptchaWidgetId.current !== null) return;
       grecaptcha.ready(() => {
-        if (recaptchaWidgetRef.current && recaptchaWidgetId.current === null) {
+        if (active && recaptchaWidgetRef.current && recaptchaWidgetId.current === null) {
           recaptchaWidgetId.current = grecaptcha.render(recaptchaWidgetRef.current, {
             sitekey: recaptchaSiteKey,
           });
@@ -123,8 +134,13 @@ const Login: React.FC = () => {
       renderWidget();
       existingScript.addEventListener('load', renderWidget, { once: true });
       return () => {
+        active = false;
         window.clearInterval(retry);
         existingScript.removeEventListener('load', renderWidget);
+        const widgetId = recaptchaWidgetId.current;
+        if (widgetId !== null) (window as RecaptchaWindow).grecaptcha?.reset?.(widgetId);
+        recaptchaWidgetId.current = null;
+        recaptchaWidgetRef.current?.replaceChildren();
       };
     }
 
@@ -137,10 +153,15 @@ const Login: React.FC = () => {
     document.head.appendChild(script);
 
     return () => {
+      active = false;
       window.clearInterval(retry);
       script.removeEventListener('load', renderWidget);
+      const widgetId = recaptchaWidgetId.current;
+      if (widgetId !== null) (window as RecaptchaWindow).grecaptcha?.reset?.(widgetId);
+      recaptchaWidgetId.current = null;
+      recaptchaWidgetRef.current?.replaceChildren();
     };
-  }, [recaptchaState, recaptchaSiteKey]);
+  }, [recaptchaState, recaptchaConfigured, recaptchaSiteKey]);
 
   useEffect(() => {
     let active = true;
@@ -154,13 +175,11 @@ const Login: React.FC = () => {
           setRecaptchaState('error');
           return;
         }
-        const siteKey = status.siteKey?.trim() || import.meta.env.VITE_RECAPTCHA_SITE_KEY || '';
-        setRecaptchaSiteKey(siteKey);
-        if (status.enabled && (!status.configured || !siteKey)) {
-          setRecaptchaError('reCAPTCHA is enabled but not fully configured. Please contact an administrator.');
-          setRecaptchaState('error');
-          return;
-        }
+        const activeSiteKey = status.siteKey?.trim()
+          || import.meta.env.VITE_RECAPTCHA_SITE_KEY
+          || '';
+        setRecaptchaSiteKey(activeSiteKey);
+        setRecaptchaConfigured(Boolean(activeSiteKey) && (status.secretConfigured ?? status.configured));
         setRecaptchaState(status.enabled ? 'enabled' : 'disabled');
       })
       .catch(() => {
@@ -237,14 +256,18 @@ const Login: React.FC = () => {
       }
       let token: string | undefined;
       if (recaptchaState === 'enabled') {
+        if (!recaptchaConfigured || !recaptchaSiteKey) {
+          setError('reCAPTCHA is not fully configured. Contact an administrator.');
+          return;
+        }
         if (recaptchaWidgetId.current === null) {
           setError('reCAPTCHA is still loading. Please wait a moment and try again.');
           return;
         }
-        token = (window as any).grecaptcha?.getResponse?.(recaptchaWidgetId.current ?? undefined) || '';
+        token = (window as RecaptchaWindow).grecaptcha?.getResponse?.(recaptchaWidgetId.current ?? undefined) || '';
         if (!token) {
           setError('Please complete the reCAPTCHA before signing in.');
-          (window as any).grecaptcha?.reset?.(recaptchaWidgetId.current ?? undefined);
+          (window as RecaptchaWindow).grecaptcha?.reset?.(recaptchaWidgetId.current ?? undefined);
           return;
         }
       }
@@ -253,7 +276,7 @@ const Login: React.FC = () => {
     } catch (caught) {
       if (startCountdown(caught)) setError('');
       else setError(caught instanceof Error ? caught.message : 'We could not complete sign in.');
-      (window as any).grecaptcha?.reset?.(recaptchaWidgetId.current ?? undefined);
+      (window as RecaptchaWindow).grecaptcha?.reset?.(recaptchaWidgetId.current ?? undefined);
     } finally {
       setIsLoading(false);
     }
@@ -421,7 +444,13 @@ const Login: React.FC = () => {
             {recaptchaState === 'loading' ? (
               <p className="mt-3 text-sm text-slate-500">Loading reCAPTCHA…</p>
             ) : recaptchaState === 'enabled' ? (
-              <div ref={recaptchaWidgetRef} data-testid="g-recaptcha" className="g-recaptcha" />
+              recaptchaConfigured && recaptchaSiteKey ? (
+                <div ref={recaptchaWidgetRef} data-testid="g-recaptcha" className="g-recaptcha" />
+              ) : (
+                <p role="alert" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+                  reCAPTCHA is not fully configured. Contact an administrator.
+                </p>
+              )
             ) : recaptchaState === 'disabled' ? (
               <p className="mt-3 text-sm text-slate-500">
                 reCAPTCHA is disabled. Ask an administrator to enable it in Settings.

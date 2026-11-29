@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { CalendarDays, Check, Clock3, Hourglass, MapPin, QrCode, Timer, UserCheck } from 'lucide-react';
 import EventQRCode from '../common/EventQRCode';
 import type { EventRecord, UserRole } from '../../types/eventAttendance';
-import { canShowAttendanceAction, canShowRegistrationAction, durationLabel, registrationLabel, requiredAttendanceLabel } from '../../utils/eventLabels';
+import { canShowAttendanceAction, canShowRegistrationAction, durationLabel, eventStatusLabel, registrationLabel, requiredAttendanceLabel } from '../../utils/eventLabels';
 import { eventDateLabel, eventTimeLabel } from '../../utils/eventTime';
 
 interface Props {
@@ -103,7 +103,7 @@ function renderEventCard(
   registrationDisabled = false,
 ) {
   return <article key={event.id} className="app-card flex flex-col p-6">
-        <div className="flex items-start justify-between gap-4"><div><p className="app-label">{event.audience === 'all' ? 'COT event' : `${event.audience} event`}</p><h2 className="text-xl font-bold text-[#10203B]">{event.name}</h2></div><span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-sky-700">{event.status}</span></div>
+        <div className="flex items-start justify-between gap-4"><div><p className="app-label">{event.audience === 'all' ? 'COT event' : `${event.audience} event`}</p><h2 className="text-xl font-bold text-[#10203B]">{event.name}</h2></div><span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-sky-700">{eventStatusLabel(event.status)}</span></div>
         <p className="mt-4 min-h-12 text-sm leading-6 text-[#334155]">{event.description || 'Event details are available from the organizer.'}</p>
         <div className="mt-5 grid grid-cols-2 gap-4 text-sm"><Info icon={CalendarDays} label="Date" value={dateLabel(event.starts_at)} /><Info icon={Clock3} label="Time" value={`${timeLabel(event.starts_at)} – ${timeLabel(event.ends_at)}`} /><Info icon={MapPin} label="Venue" value={event.venue} /><Info icon={QrCode} label="Method" value={methodLabel(event.attendance_method)} /><Info icon={Hourglass} label="Event length" value={durationLabel(event.duration_minutes)} /><Info icon={Timer} label="Required attendance" value={requiredAttendanceLabel(event.required_attendance_minutes)} /></div>
         <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-[#E2E3DF] pt-4 text-xs text-[#64748B]"><span>Organizer: {event.organizer_name}</span>{registrationLabel(event) === 'Registration required' && <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-1 text-amber-800">Registration required</span>}{registrationLabel(event) === 'Registration not required' && <span className="rounded-full border border-[#E2E3DF] bg-[#FAF9F5] px-2 py-1 text-[#475569]">Registration not required</span>}</div>

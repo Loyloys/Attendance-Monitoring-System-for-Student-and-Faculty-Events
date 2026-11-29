@@ -46,6 +46,13 @@ async function googleSignIn(client, overrides = {}, body = {}) {
   return send(client, 'post', '/api/auth/google/', { credential: 'fake-credential', ...body });
 }
 
+async function completeGoogleSignup(client, body = {}) {
+  return send(client, 'post', '/api/auth/google/complete-profile/', {
+    department: 'IT',
+    ...body,
+  });
+}
+
 /**
  * Runs `body` with a temporary GOOGLE_ALLOWED_HOSTED_DOMAINS value. The env module
  * freezes its config at import time, so the subdomain process is the honest way to
@@ -180,7 +187,7 @@ test('a new Google identity submits a pending signup request with no User yet', 
   assert.equal(started.body.status, 'profile_incomplete');
   assert.equal(started.body.prefill.email, 'new.user@gmail.com');
   assert.equal(started.body.prefill.name, 'New User');
-  const completed = await send(client, 'post', '/api/auth/google/complete-profile/', {});
+  const completed = await completeGoogleSignup(client);
   // AD003.3: pending request stored; no User, no role, no session.
   assert.equal(completed.status, 202, JSON.stringify(completed.body));
   assert.equal(completed.body.status, 'signup_pending');
@@ -373,10 +380,10 @@ test('simultaneous signup requests for one identity create a single pending requ
   const second = await open('STU705');
   const service = googleService;
   const [responseA, responseB] = await Promise.all([
-    send(first.client, 'post', '/api/auth/google/complete-profile/', {}),
+    completeGoogleSignup(first.client),
     (async () => {
       await stubVerifier(claims());
-      return send(second.client, 'post', '/api/auth/google/complete-profile/', {});
+      return completeGoogleSignup(second.client);
     })(),
   ]);
   // AD003.3: both submissions converge on one pending request; no User exists.
@@ -391,7 +398,7 @@ test('simultaneous signup requests for one identity create a single pending requ
 test('a pending signup reaches no attendance feature until admin approval', async () => {
   const client = agent();
   await googleSignIn(client);
-  const submitted = await send(client, 'post', '/api/auth/google/complete-profile/', {});
+  const submitted = await completeGoogleSignup(client);
   assert.equal(submitted.status, 202, JSON.stringify(submitted.body));
   // No session: refresh and logout paths stay unauthenticated.
   assert.equal((await client.get('/api/auth/me/')).status, 401);
@@ -454,7 +461,7 @@ test('a missing client id leaves the server in a clear unavailable state', () =>
 test('a Google-only account cannot be signed into with a password', async () => {
   const client = agent();
   await googleSignIn(client);
-  await send(client, 'post', '/api/auth/google/complete-profile/', {
+  await completeGoogleSignup(client, {
     accountId: 'STU703', department: 'IT', name: 'No Password',
   });
   const fresh = agent();
@@ -730,7 +737,7 @@ test('a new Google signup stays pending and reaches no attendance feature until 
   const client = agent();
   const started = await googleSignIn(client, { email: 'new.user@gmail.com', sub: 'google-sub-pending' });
   assert.equal(started.status, 200, JSON.stringify(started.body));
-  const completed = await send(client, 'post', '/api/auth/google/complete-profile/', {});
+  const completed = await completeGoogleSignup(client);
   // GST001.0/AD003.3: OAuth alone grants no role or access; no User exists.
   assert.equal(completed.status, 202, JSON.stringify(completed.body));
   assert.equal(completed.body.status, 'signup_pending');
@@ -747,7 +754,7 @@ test('a new Google signup stays pending and reaches no attendance feature until 
 test('an admin-approved signup creates the User with the assigned role', async () => {
   const client = agent();
   await googleSignIn(client, { email: 'new.user@gmail.com', sub: 'google-sub-student-only' });
-  await send(client, 'post', '/api/auth/google/complete-profile/', {});
+  await completeGoogleSignup(client);
 
   await createUser({ username: 'ADM009', role: 'admin' });
   const { agent: adminClient } = await login('ADM009');
@@ -755,6 +762,7 @@ test('an admin-approved signup creates the User with the assigned role', async (
   assert.ok(pending);
   const approved = await send(adminClient, 'post', `/api/admin/signup-requests/${pending._id}/approve/`, {
     role: 'Student', department: 'IT', accountId: 'STU501',
+    revision: pending.revision,
   });
   assert.equal(approved.status, 201, JSON.stringify(approved.body));
   assert.equal(approved.body.role, 'Student');
@@ -871,7 +879,7 @@ test('a new Google signup stays pending and never receives a privileged role', a
 
   // A clean submission, still chosen on the Administrator screen, produces a
   // PENDING request. Selecting a privileged account type grants nothing.
-  const completed = await send(client, 'post', '/api/auth/google/complete-profile/', {});
+  const completed = await completeGoogleSignup(client);
   assert.equal(completed.status, 202, JSON.stringify(completed.body));
   assert.equal(completed.body.status, 'signup_pending');
   assert.equal(await getModels().User.countDocuments({ accountIdNormalized: 'stu900' }), 0);
@@ -923,7 +931,7 @@ test('a new identity chosen on the Faculty screen stays pending with no role gra
   assert.match(attempted.body.role, /assigned by an administrator/);
   assert.equal(await getModels().User.countDocuments({ accountIdNormalized: 'stu708' }), 0);
 
-  const completed = await send(client, 'post', '/api/auth/google/complete-profile/', {});
+  const completed = await completeGoogleSignup(client);
   // AD003.3: pending request; no User and no role until admin approval.
   assert.equal(completed.status, 202, JSON.stringify(completed.body));
   assert.equal(completed.body.status, 'signup_pending');

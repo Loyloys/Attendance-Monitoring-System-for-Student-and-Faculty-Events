@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { OAuth2Client } from 'google-auth-library';
 import { env } from '../config/env.js';
 import { RevokedIdentifier, SignupRequest, User, UserProfile } from '../models/index.js';
-import { ROLES, pendingRoleForEmail } from '../utils/domain.js';
+import { DEPARTMENTS, ROLES, pendingRoleForEmail } from '../utils/domain.js';
 import {
   AppError,
   AuthenticationError,
@@ -443,14 +443,14 @@ export async function authenticateWithGoogle(request, body, response) {
 }
 
 /**
- * Step 2. Submits an EMAIL-ONLY account request for a verified Google identity.
+ * Step 2. Submits an account request for a verified Google identity.
  *
  * GST001.0 / AD003.3: OAuth alone must not grant an application role or access,
- * and NO User account is created here. The applicant provides NOTHING typed:
- * the email and name come from the VERIFIED ID token (never browser input), and
+ * and NO User account is created here. The email and name come from the
+ * VERIFIED ID token (never browser input), and
  * the pending role is inferred server-side from the verified email domain (see
- * PENDING_ROLE_BY_EMAIL_DOMAIN). Department/course is assigned by an
- * administrator during approval and is never collected from the applicant.
+ * PENDING_ROLE_BY_EMAIL_DOMAIN). The applicant's department choice is validated
+ * against DEPARTMENTS and shown to the administrator for confirmation.
  * Repeat submissions update the same pending request (safe handling of repeats).
  */
 export async function completeGoogleProfile(request, body, response) {
@@ -467,13 +467,6 @@ export async function completeGoogleProfile(request, body, response) {
   if (Object.hasOwn(body || {}, 'role') || Object.hasOwn(body || {}, 'approvalStatus') || Object.hasOwn(body || {}, 'isActive')) {
     throw new ValidationError({ role: 'Your role is assigned by an administrator and cannot be chosen here.' });
   }
-  if (Object.hasOwn(body || {}, 'department')) {
-    // The department dropdown moved to the ADMIN approval screen. A browser that
-    // still submits one (stale page, scripted request) is told so explicitly
-    // rather than having the value silently ignored.
-    throw new ValidationError({ department: 'Your department is assigned by an administrator when your request is reviewed.' });
-  }
-
   // From the verified Google identity only. An unmatched domain simply gets no
   // inferred role; the administrator assigns one at approval.
   const pendingRole = pendingRoleForEmail(identity.email);
@@ -484,6 +477,11 @@ export async function completeGoogleProfile(request, body, response) {
   if (approved) {
     delete request.session.pendingGoogleIdentity;
     return signInDocument(request, approved.document);
+  }
+
+  const department = typeof body?.department === 'string' ? body.department.trim() : '';
+  if (!DEPARTMENTS.includes(department)) {
+    throw new ValidationError({ department: `Select a department or course: ${DEPARTMENTS.join(', ')}.` });
   }
 
   try {
@@ -497,15 +495,15 @@ export async function completeGoogleProfile(request, body, response) {
           googlePictureUrl: identity.picture || '',
           // Verified Google profile details, kept for the administrator's review.
           displayName: (identity.name || '').slice(0, 150),
+          department,
           pendingRole,
           status: 'pending',
           reviewedAt: null,
           reviewedBy: null,
         },
-        // Email-only request: accountId, department and phone stay empty until
-        // an administrator assigns them during approval. A repeat submission
-        // never overwrites them with browser input because it never receives any.
-        $setOnInsert: { createdAt: new Date(), accountId: '', department: '', phone: '' },
+        // The applicant's requested department is retained for admin review;
+        // accountId and phone remain assigned/collected during admin approval.
+        $setOnInsert: { createdAt: new Date(), accountId: '', phone: '' },
         $inc: { revision: 1 },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true },

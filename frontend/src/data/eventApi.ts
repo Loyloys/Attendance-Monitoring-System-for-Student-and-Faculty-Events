@@ -36,6 +36,18 @@ export type IntegrationProvider =
   | 'mongodb';
 
 export type GoogleClientIdProvider = 'signin' | 'drive' | 'calendar';
+export type GoogleCredentialVerificationOutcome =
+  | 'accepted'
+  | 'rejected'
+  | 'unreachable'
+  | 'unverified'
+  | 'not_configured';
+
+export interface GoogleCredentialVerificationResult {
+  outcome: GoogleCredentialVerificationOutcome;
+  message: string;
+  missing?: string[];
+}
 export type IntegrationDraftProvider =
   | 'google_oauth'
   | 'google_calendar'
@@ -484,6 +496,11 @@ function retryAfterSeconds(response: Response, payload: unknown) {
   return 1;
 }
 
+function hasRetryAfter(response: Response, payload: unknown) {
+  return response.headers.has('Retry-After')
+    || Boolean(payload && typeof payload === 'object' && 'retryAfterSeconds' in payload);
+}
+
 function requestErrorMessage(path: string, status: number) {
   if (status !== 403) return 'The request could not be completed.';
   if (path === '/auth/login/') {
@@ -508,7 +525,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}, allowCsrfRet
   syncCsrfCookie();
   const payload = response.status === 204 ? undefined : await response.json().catch(() => undefined);
   if (!response.ok) {
-    if (response.status === 429 || response.status === 503) {
+    if (response.status === 429 || (response.status === 503 && hasRetryAfter(response, payload))) {
       const retryAfter = retryAfterSeconds(response, payload);
       const duration = `${retryAfter} second${retryAfter === 1 ? '' : 's'}`;
       const message = response.status === 429
@@ -526,7 +543,12 @@ async function requestJson<T>(path: string, init: RequestInit = {}, allowCsrfRet
       if (csrfToken) return requestJson<T>(path, init, false);
     }
     throw new ApiError(
-      errorMessage(payload, requestErrorMessage(path, response.status)),
+      errorMessage(
+        payload,
+        response.status === 503
+          ? 'Service temporarily unavailable. Please try again shortly.'
+          : requestErrorMessage(path, response.status),
+      ),
       response.status,
       payload,
     );
@@ -579,8 +601,8 @@ export const eventApi = {
   emailDeliveryStatus() {
     return requestJson<{ configured: boolean; missing: string[] }>('/auth/email/status/');
   },
-  async requestEmailSignup(email: string) {
-    return requestJson<{ message: string }>('/auth/email/signup/', { method: 'POST', body: JSON.stringify({ email }) });
+  async requestEmailSignup(email: string, department: string) {
+    return requestJson<{ message: string }>('/auth/email/signup/', { method: 'POST', body: JSON.stringify({ email, department }) });
   },
   async verifyEmailSignup(token: string) {
     return requestJson<{ status: string; message: string }>('/auth/email/verify/', { method: 'POST', body: JSON.stringify({ token }) });
@@ -597,18 +619,18 @@ export const eventApi = {
       body: JSON.stringify({ credential, selectedRole }),
     });
   },
-  async completeGoogleProfile() {
-    // Email-only account request: the server takes everything it stores from
-    // the verified Google identity, so the browser deliberately sends nothing.
+  async completeGoogleProfile(department: string) {
+    // The Google identity stays server-verified; the applicant only submits a
+    // requested department, which is validated and reviewed before approval.
     return requestJson<{ status: 'signed_in' | 'signup_pending'; user?: AuthUser; message?: string }>('/auth/google/complete-profile/', {
       method: 'POST',
-      body: '{}',
+      body: JSON.stringify({ department }),
     });
   },
   /**
-   * AD003.3 admin review of email-only signup requests. Approval creates the
-   * User with the administrator-assigned account ID, department (one of the
-   * fixed five) and role; rejection never creates one.
+   * AD003.3 admin review of signup requests. Approval creates the
+   * User with an administrator-confirmed department, account ID, and role;
+   * rejection never creates one.
    */
   adminSignupRequests(status: 'pending' | 'approved' | 'rejected' = 'pending') {
     return requestJson<AdminSignupRequest[]>(`/admin/signup-requests/?status=${status}`);
@@ -687,29 +709,80 @@ export const eventApi = {
     });
   },
   googleClientIdSettings(provider: GoogleClientIdProvider) {
-    return requestJson<{ provider: GoogleClientIdProvider; clientId: string; available: boolean; source: 'environment' | 'admin'; overridden: boolean }>(
+    return requestJson<{
+      provider: GoogleClientIdProvider;
+      clientId: string;
+      available: boolean;
+      source: 'environment' | 'admin';
+      overridden: boolean;
+      secretConfigured?: boolean;
+      secretSource?: 'admin' | 'env' | 'missing';
+      secretStorageError?: boolean;
+    }>(
       `/admin/settings/google-client-id/${provider}/`,
     );
   },
-  updateGoogleClientId(provider: GoogleClientIdProvider, clientId: string) {
-    return requestJson<{ provider: GoogleClientIdProvider; clientId: string; available: boolean; source: 'environment' | 'admin'; overridden: boolean }>(
+  updateGoogleClientId(provider: GoogleClientIdProvider, clientId?: string, secretKey?: string) {
+    return requestJson<{
+      provider: GoogleClientIdProvider;
+      clientId: string;
+      available: boolean;
+      source: 'environment' | 'admin';
+      overridden: boolean;
+      secretConfigured?: boolean;
+      secretSource?: 'admin' | 'env' | 'missing';
+      secretStorageError?: boolean;
+    }>(
       `/admin/settings/google-client-id/${provider}/`,
-      { method: 'PUT', body: JSON.stringify({ clientId }) },
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...(clientId === undefined ? {} : { clientId }),
+          ...(secretKey === undefined ? {} : { secretKey }),
+        }),
+      },
     );
   },
   resetGoogleClientId(provider: GoogleClientIdProvider) {
-    return requestJson<{ provider: GoogleClientIdProvider; clientId: string; available: boolean; source: 'environment' | 'admin'; overridden: boolean }>(
+    return requestJson<{
+      provider: GoogleClientIdProvider;
+      clientId: string;
+      available: boolean;
+      source: 'environment' | 'admin';
+      overridden: boolean;
+      secretConfigured?: boolean;
+      secretSource?: 'admin' | 'env' | 'missing';
+      secretStorageError?: boolean;
+    }>(
       `/admin/settings/google-client-id/${provider}/`,
       { method: 'DELETE' },
     );
   },
-  async recaptchaSettings() {
-    return requestJson<{ enabled: boolean; available: boolean; configured: boolean; siteKey?: string }>('/admin/settings/recaptcha/');
+  verifyGoogleCredentials(provider: 'drive' | 'calendar') {
+    return requestJson<GoogleCredentialVerificationResult>(
+      `/admin/settings/google-credentials/${provider}/verify/`,
+      { method: 'POST', body: '{}' },
+    );
   },
-  async updateRecaptchaSettings(enabled: boolean, siteKey?: string) {
+  async recaptchaSettings() {
+    return requestJson<{
+      enabled: boolean;
+      available: boolean;
+      configured: boolean;
+      overridden: boolean;
+      secretConfigured: boolean;
+      secretSource: 'admin' | 'env' | 'missing';
+      siteKey?: string;
+    }>('/admin/settings/recaptcha/');
+  },
+  async updateRecaptchaSettings(enabled: boolean, siteKey?: string, secretKey?: string) {
     return requestJson<{ enabled: boolean; available: boolean }>('/admin/settings/recaptcha/', {
       method: 'PUT',
-      body: JSON.stringify({ enabled, ...(siteKey === undefined ? {} : { siteKey }) }),
+      body: JSON.stringify({
+        enabled,
+        ...(siteKey === undefined ? {} : { siteKey }),
+        ...(secretKey === undefined ? {} : { secretKey }),
+      }),
     });
   },
   async mapPickerSettings() {

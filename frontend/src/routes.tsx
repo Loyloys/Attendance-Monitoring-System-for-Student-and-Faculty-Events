@@ -64,7 +64,7 @@ export default function AppRoutes() {
       <Route path="/faculty/mark-attendance" element={<Navigate to="/portal?view=dashboard" replace />} />
 
       <Route path="/admin/dashboard" element={<RequireAuth allowedRoles={['admin']}><AdminPageWrapper><AdminWorkspace /></AdminPageWrapper></RequireAuth>} />
-      {/* AD003.3: review of email-only signup requests; approval creates the User. */}
+      {/* AD003.3: review of signup requests; approval creates the User. */}
       <Route path="/admin/signup-requests" element={<RequireAuth allowedRoles={['admin']}><AdminPageWrapper><AdminWorkspace /></AdminPageWrapper></RequireAuth>} />
       <Route path="/admin/users" element={<RequireAuth allowedRoles={['admin']}><AdminPageWrapper><AdminWorkspace /></AdminPageWrapper></RequireAuth>} />
       <Route path="/admin/events" element={<RequireAuth allowedRoles={['admin']}><AdminPageWrapper><AdminWorkspace /></AdminPageWrapper></RequireAuth>} />

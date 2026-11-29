@@ -71,11 +71,11 @@ export async function connectDatabase(uri = env.mongoUri) {
  *     issuance converge on one credential. Excluding only the tracking model would
  *     still let a routine restart apply the QR index to the live database, which is
  *     exactly the rollout that has to be authorised.
- *   - `SignupRequest`     - AD003.3 email-only pending requests. A new collection
+ *   - `SignupRequest`     - AD003.3 pending account requests. A new collection
  *     plus its indexes must never be created implicitly on the live database by a
  *     routine start; creation waits for explicit approval. Existing databases may
  *     also have the previous full unique `googleSub` index, which must be reviewed
- *     and replaced with the partial unique index before multiple email-only
+ *     and replaced with the partial unique index before multiple pending
  *     requests can be safely accepted.
  *   - `SystemSetting`, `Announcement`, and `EmailActionToken` - Admin settings,
  *     announcements, and one-use email tokens. Token expiration is enforced by

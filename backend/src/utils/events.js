@@ -11,7 +11,7 @@
  * about its position. It raises the cost of remote check-in; it does not
  * eliminate it.
  */
-import { LOCATION_POLICY, geofenceFor } from '../utils/domain.js';
+import { EVENT_STATUSES, LOCATION_POLICY, geofenceFor } from '../utils/domain.js';
 import { ValidationError } from '../utils/errors.js';
 import { distanceToPolygonMeters, pointInPolygon } from './geofence.js';
 
@@ -121,6 +121,31 @@ export function effectiveEventStatus(event, now = new Date()) {
   if (now < event.startsAt) return 'upcoming';
   if (now <= event.endsAt) return 'ongoing';
   return 'completed';
+}
+
+export function eventStatusLabel(event, now = new Date()) {
+  return {
+    upcoming: 'Approved',
+    ongoing: 'Ongoing',
+    completed: 'Completed',
+    cancelled: 'Cancelled',
+  }[effectiveEventStatus(event, now)];
+}
+
+export function resolveEventStatusForWrite(requestedStatus, existingStatus = null, creating = false) {
+  if (requestedStatus !== undefined && !EVENT_STATUSES.includes(requestedStatus)) {
+    throw new ValidationError({ status: 'Choose a valid status.' });
+  }
+  if (creating) {
+    if (requestedStatus === 'cancelled') {
+      throw new ValidationError({ status: 'New events must be published.' });
+    }
+    return 'published';
+  }
+
+  const status = requestedStatus ?? existingStatus ?? 'published';
+  if (!EVENT_STATUSES.includes(status)) throw new ValidationError({ status: 'Choose a valid status.' });
+  return status;
 }
 
 export function isCheckInOpen(event, now = new Date()) {

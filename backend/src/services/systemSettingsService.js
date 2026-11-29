@@ -1,14 +1,18 @@
 import { SystemSetting } from '../models/index.js';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
-import { encryptSecret, isSecretStorageConfigured } from '../utils/secretBox.js';
+import { decryptSecret, encryptSecret, isSecretStorageConfigured } from '../utils/secretBox.js';
+import { withOptionalTransaction } from '../utils/optimisticConcurrency.js';
 
 export const GOOGLE_OAUTH_SETTING = 'google_oauth_enabled';
 export const GOOGLE_SIGN_IN_CLIENT_ID_SETTING = 'google_signin_client_id';
 export const GOOGLE_DRIVE_CLIENT_ID_SETTING = 'google_drive_client_id';
 export const GOOGLE_CALENDAR_CLIENT_ID_SETTING = 'google_calendar_client_id';
+export const GOOGLE_DRIVE_CLIENT_SECRET_SETTING = 'google_drive_client_secret';
+export const GOOGLE_CALENDAR_CLIENT_SECRET_SETTING = 'google_calendar_client_secret';
 export const RECAPTCHA_SETTING = 'recaptcha_enabled';
 export const RECAPTCHA_SITE_KEY_SETTING = 'recaptcha_site_key';
+export const RECAPTCHA_SECRET_KEY_SETTING = 'recaptcha_secret_key';
 export const MAP_PICKER_SETTING = 'map_picker_enabled';
 export const MAP_TILE_PROVIDER_KEY_SETTING = 'map_tile_provider_api_key';
 export const GOOGLE_CALENDAR_SETTING = 'google_calendar_enabled';
@@ -30,6 +34,11 @@ const GOOGLE_CLIENT_ID_SETTINGS = Object.freeze({
   signin: Object.freeze({ settingId: GOOGLE_SIGN_IN_CLIENT_ID_SETTING, environmentClientId: () => env.googleSignInClientId }),
   drive: Object.freeze({ settingId: GOOGLE_DRIVE_CLIENT_ID_SETTING, environmentClientId: () => env.googleDriveClientId }),
   calendar: Object.freeze({ settingId: GOOGLE_CALENDAR_CLIENT_ID_SETTING, environmentClientId: () => env.googleCalendarClientId }),
+});
+
+const GOOGLE_CLIENT_SECRET_SETTINGS = Object.freeze({
+  drive: Object.freeze({ settingId: GOOGLE_DRIVE_CLIENT_SECRET_SETTING, environmentSecret: () => env.googleDriveClientSecret }),
+  calendar: Object.freeze({ settingId: GOOGLE_CALENDAR_CLIENT_SECRET_SETTING, environmentSecret: () => env.googleCalendarClientSecret }),
 });
 
 function googleClientIdSetting(provider) {
@@ -59,7 +68,7 @@ export async function googleClientIdStatus(provider) {
   try {
     const setting = await SystemSetting.findById(config.settingId).lean();
     const overridden = setting != null;
-    return {
+    const status = {
       provider,
       clientId: overridden
         ? (typeof setting.value === 'string' ? setting.value.trim() : '')
@@ -68,9 +77,137 @@ export async function googleClientIdStatus(provider) {
       source: overridden ? 'admin' : 'environment',
       overridden,
     };
+    if (Object.hasOwn(GOOGLE_CLIENT_SECRET_SETTINGS, provider)) {
+      const secretStatus = await googleClientSecretStatus(provider);
+      status.secretConfigured = secretStatus.configured;
+      status.secretSource = secretStatus.source;
+      if (secretStatus.storageError) status.secretStorageError = true;
+    }
+    return status;
   } catch (error) {
     console.error(`Could not read the persisted Google ${provider} Client ID setting:`, error?.name || 'unknown error');
     return { provider, clientId: '', available: false, source: null, overridden: false };
+  }
+}
+
+function googleClientSecretSetting(provider) {
+  if (!Object.hasOwn(GOOGLE_CLIENT_SECRET_SETTINGS, provider)) {
+    throw new AppError(400, 'A valid Google Drive or Calendar integration is required.');
+  }
+  return GOOGLE_CLIENT_SECRET_SETTINGS[provider];
+}
+
+export async function googleClientSecret(provider) {
+  const { secret, source } = await resolveGoogleClientSecret(provider);
+  return { secret, source };
+}
+
+async function resolveGoogleClientSecret(provider) {
+  const config = googleClientSecretSetting(provider);
+  let decryptionFailed = false;
+  try {
+    const setting = await SystemSetting.findById(config.settingId).lean();
+    if (typeof setting?.value === 'string' && setting.value) {
+      try {
+        const secret = decryptSecret(setting.value).trim();
+        if (secret) return { secret, source: 'admin', storageError: false };
+      } catch {
+        decryptionFailed = true;
+        console.warn(`[Google ${provider}] Saved client secret could not be decrypted; using the backend environment fallback.`);
+      }
+    }
+  } catch {
+    console.warn(`[Google ${provider}] Saved client secret could not be read; using the backend environment fallback.`);
+  }
+  const secret = config.environmentSecret();
+  return {
+    secret,
+    source: secret ? 'env' : 'missing',
+    storageError: decryptionFailed,
+  };
+}
+
+export async function googleClientSecretStatus(provider) {
+  const { secret, source, storageError } = await resolveGoogleClientSecret(provider);
+  return { configured: Boolean(secret), source, storageError };
+}
+
+async function saveGoogleClientSecret(provider, secretKey, actor, session) {
+  const config = googleClientSecretSetting(provider);
+  if (typeof secretKey !== 'string' || secretKey.trim().length > 512) {
+    throw new AppError(400, 'A valid Google OAuth client secret string is required.');
+  }
+  const value = secretKey.trim();
+  if (value && !isSecretStorageConfigured()) {
+    throw new AppError(503, 'EVENT_QR_ENCRYPTION_KEY must be configured before a Google OAuth client secret can be saved.');
+  }
+  if (value) {
+    await SystemSetting.findByIdAndUpdate(
+      config.settingId,
+      { $set: { value: encryptSecret(value), updatedAt: new Date(), updatedBy: actor?._id || null } },
+      {
+        upsert: true,
+        new: true,
+        runValidators: true,
+        setDefaultsOnInsert: true,
+        ...(session ? { session } : {}),
+      },
+    );
+  } else {
+    await SystemSetting.deleteOne(
+      { _id: config.settingId },
+      session ? { session } : {},
+    );
+  }
+}
+
+async function applyGoogleClientSettings(provider, { clientId, secretKey }, actor, session) {
+  if (secretKey !== undefined) await saveGoogleClientSecret(provider, secretKey, actor, session);
+  if (clientId !== undefined) {
+    const config = googleClientIdSetting(provider);
+    await SystemSetting.findByIdAndUpdate(
+      config.settingId,
+      { $set: { value: clientId.trim(), updatedAt: new Date(), updatedBy: actor?._id || null } },
+      {
+        upsert: true,
+        new: true,
+        runValidators: true,
+        setDefaultsOnInsert: true,
+        ...(session ? { session } : {}),
+      },
+    );
+  }
+}
+
+async function applyGoogleClientSettingsWithCompensation(provider, changes, actor) {
+  const settingIds = [
+    ...(changes.secretKey === undefined ? [] : [googleClientSecretSetting(provider).settingId]),
+    ...(changes.clientId === undefined ? [] : [googleClientIdSetting(provider).settingId]),
+  ];
+  const snapshots = await Promise.all(settingIds.map(async id => ({
+    id,
+    setting: await SystemSetting.findById(id).lean(),
+  })));
+  try {
+    await applyGoogleClientSettings(provider, changes, actor);
+  } catch (error) {
+    try {
+      for (const { id, setting } of snapshots) {
+        if (setting) {
+          await SystemSetting.findByIdAndUpdate(
+            id,
+            { $set: { value: setting.value, updatedAt: setting.updatedAt, updatedBy: setting.updatedBy } },
+            { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
+          );
+        } else {
+          await SystemSetting.deleteOne({ _id: id });
+        }
+      }
+    } catch (rollbackError) {
+      console.error('Could not fully restore Google OAuth client settings after a failed save:', rollbackError?.name || 'unknown error');
+      throw new AppError(503, 'Google OAuth settings could not be fully restored after a failed save. Check the current settings before retrying.');
+    }
+    throw error;
   }
 }
 
@@ -94,6 +231,44 @@ export async function setGoogleClientId(provider, clientId, actor) {
     if (error instanceof AppError) throw error;
     console.error(`Could not persist the Google ${provider} Client ID setting:`, error?.name || 'unknown error');
     throw new AppError(503, 'The Google Client ID could not be saved. No setting change was made.');
+  }
+}
+
+export async function setGoogleClientSettings(provider, { clientId, secretKey }, actor) {
+  googleClientIdSetting(provider);
+  if (clientId === undefined && secretKey === undefined) {
+    throw new AppError(400, 'A Google Client ID or client secret setting is required.');
+  }
+  if (clientId !== undefined && (
+    typeof clientId !== 'string'
+    || clientId.trim().length > 512
+    || !/^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId.trim())
+  )) {
+    throw new AppError(400, 'A valid Google OAuth web Client ID is required.');
+  }
+  if (secretKey !== undefined) {
+    googleClientSecretSetting(provider);
+    if (typeof secretKey !== 'string' || secretKey.trim().length > 512) {
+      throw new AppError(400, 'A valid Google OAuth client secret string is required.');
+    }
+    if (secretKey.trim() && !isSecretStorageConfigured()) {
+      throw new AppError(503, 'EVENT_QR_ENCRYPTION_KEY must be configured before a Google OAuth client secret can be saved.');
+    }
+  }
+  try {
+    if (clientId !== undefined && secretKey !== undefined) {
+      await withOptionalTransaction(
+        session => applyGoogleClientSettings(provider, { clientId, secretKey }, actor, session),
+        () => applyGoogleClientSettingsWithCompensation(provider, { clientId, secretKey }, actor),
+      );
+    } else {
+      await applyGoogleClientSettings(provider, { clientId, secretKey }, actor);
+    }
+    return googleClientIdStatus(provider);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    console.error('Could not persist Google OAuth client settings:', error?.name || 'unknown error');
+    throw new AppError(503, 'The Google OAuth client settings could not be saved. No setting change was confirmed.');
   }
 }
 
@@ -124,37 +299,101 @@ export async function setGoogleOAuthStatus(enabled, actor) {
   }
 }
 
+function environmentRecaptchaSecret() {
+  return process.env.RECAPTCHA_SECRET_KEY?.trim() || '';
+}
+
+async function resolveRecaptchaSecret() {
+  try {
+    const setting = await SystemSetting.findById(RECAPTCHA_SECRET_KEY_SETTING).lean();
+    if (typeof setting?.value === 'string' && setting.value) {
+      try {
+        const secret = decryptSecret(setting.value).trim();
+        if (secret) return { secret, source: 'admin' };
+      } catch {
+        console.warn('[reCAPTCHA] Saved secret could not be decrypted; using the backend environment fallback.');
+      }
+    }
+  } catch {
+    console.warn('[reCAPTCHA] Saved secret could not be read; using the backend environment fallback.');
+  }
+  const secret = environmentRecaptchaSecret();
+  return { secret, source: secret ? 'env' : 'missing' };
+}
+
+export async function recaptchaSecret() {
+  return (await resolveRecaptchaSecret()).secret;
+}
+
 export async function recaptchaStatus() {
   try {
-    const [setting, siteKeySetting] = await Promise.all([
+    const [setting, siteKeySetting, resolvedSecret] = await Promise.all([
       SystemSetting.findById(RECAPTCHA_SETTING).lean(),
       SystemSetting.findById(RECAPTCHA_SITE_KEY_SETTING).lean(),
+      resolveRecaptchaSecret(),
     ]);
+    const siteKey = typeof siteKeySetting?.value === 'string' ? siteKeySetting.value.trim() : '';
+    const secretConfigured = Boolean(resolvedSecret.secret);
     return {
       enabled: setting?.value === true,
-      siteKey: typeof siteKeySetting?.value === 'string' ? siteKeySetting.value : '',
+      siteKey,
+      overridden: Boolean(siteKeySetting && siteKey),
+      secretConfigured,
+      secretSource: resolvedSecret.source,
+      configured: Boolean(siteKey) && secretConfigured,
       available: true,
-      configured: recaptchaIsConfigured().available,
     };
   } catch (error) {
     console.error('Could not read the persisted reCAPTCHA setting:', error?.name || 'unknown error');
-    return { enabled: false, siteKey: '', available: false, configured: false };
+    const resolvedSecret = await resolveRecaptchaSecret();
+    return {
+      enabled: false,
+      siteKey: '',
+      overridden: false,
+      secretConfigured: Boolean(resolvedSecret.secret),
+      secretSource: resolvedSecret.source,
+      configured: false,
+      available: false,
+    };
   }
 }
 
-export async function setRecaptchaStatus(enabled, actor, siteKey) {
+export async function setRecaptchaStatus(enabled, actor, siteKey, secretKey) {
   if (typeof enabled !== 'boolean') throw new AppError(400, 'enabled must be true or false.');
   if (siteKey !== undefined && (typeof siteKey !== 'string' || siteKey.length > 512)) {
     throw new AppError(400, 'A valid reCAPTCHA site key string is required.');
   }
-  if (enabled && typeof siteKey === 'string' && !siteKey.trim()) {
-    throw new AppError(400, 'A reCAPTCHA site key is required before enabling reCAPTCHA.');
+  if (secretKey !== undefined && (typeof secretKey !== 'string' || secretKey.trim().length > 512)) {
+    throw new AppError(400, 'A valid reCAPTCHA secret key string is required.');
   }
-  if (enabled) {
-    const configured = recaptchaIsConfigured();
-    if (!configured.available) throw new AppError(400, configured.detail);
+  if (typeof siteKey === 'string'
+    && /^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(siteKey.trim())) {
+    throw new AppError(400, 'A Google OAuth Client ID cannot be used as a reCAPTCHA site key. Enter the site key from Google reCAPTCHA settings.');
+  }
+  const normalizedSecret = typeof secretKey === 'string' ? secretKey.trim() : undefined;
+  if (normalizedSecret) {
+    if (!isSecretStorageConfigured()) {
+      throw new AppError(503, 'EVENT_QR_ENCRYPTION_KEY must be configured before an Admin reCAPTCHA secret can be saved.');
+    }
+  }
+  const effectiveSecret = normalizedSecret !== undefined
+    ? normalizedSecret || environmentRecaptchaSecret()
+    : await recaptchaSecret();
+  if (enabled && siteKey !== '' && !effectiveSecret && normalizedSecret === undefined) {
+    throw new AppError(400, 'reCAPTCHA is missing its backend secret. Save an Admin secret or configure RECAPTCHA_SECRET_KEY in the backend environment.');
   }
   try {
+    if (normalizedSecret !== undefined) {
+      if (normalizedSecret) {
+        await SystemSetting.findByIdAndUpdate(
+          RECAPTCHA_SECRET_KEY_SETTING,
+          { $set: { value: encryptSecret(normalizedSecret), updatedAt: new Date(), updatedBy: actor?._id || null } },
+          { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
+        );
+      } else {
+        await SystemSetting.deleteOne({ _id: RECAPTCHA_SECRET_KEY_SETTING });
+      }
+    }
     if (siteKey !== undefined) {
       if (siteKey.trim()) {
         await SystemSetting.findByIdAndUpdate(
@@ -178,14 +417,6 @@ export async function setRecaptchaStatus(enabled, actor, siteKey) {
     console.error('Could not persist the reCAPTCHA settings:', error?.name || 'unknown error');
     throw new AppError(503, 'The reCAPTCHA settings could not be saved. Reload settings to confirm the current configuration.');
   }
-}
-
-export function recaptchaIsConfigured() {
-  const secretKey = process.env.RECAPTCHA_SECRET_KEY?.trim();
-  if (!secretKey) {
-    return { available: false, detail: 'reCAPTCHA is not configured on the server. Set RECAPTCHA_SECRET_KEY before enabling.' };
-  }
-  return { available: true };
 }
 
 export async function mapPickerStatus() {

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { EmailActionToken, SignupRequest, User } from '../models/index.js';
 import { createDjangoPassword } from '../utils/passwords.js';
-import { pendingRoleForEmail } from '../utils/domain.js';
+import { DEPARTMENTS, pendingRoleForEmail } from '../utils/domain.js';
 import { stableCaseInsensitive } from '../utils/identifiers.js';
 import { AppError, AuthenticationError, ConflictError, ValidationError } from '../utils/errors.js';
 import { applicationUrl, emailDeliveryStatus, sendActionEmail } from './emailService.js';
@@ -31,13 +31,14 @@ function ensureEmailConfigured() {
   }
 }
 
-async function issueToken({ purpose, emailNormalized, signupRequestId = null, userId = null, expiresIn }) {
+async function issueToken({ purpose, emailNormalized, department = '', signupRequestId = null, userId = null, expiresIn }) {
   const value = tokenValue();
   const _id = tokenHash(value);
   await EmailActionToken.create({
     _id,
     purpose,
     emailNormalized,
+    department,
     signupRequestId,
     userId,
     expiresAt: new Date(Date.now() + expiresIn),
@@ -45,15 +46,20 @@ async function issueToken({ purpose, emailNormalized, signupRequestId = null, us
   return { value, _id };
 }
 
-export async function requestEmailSignup(emailValue) {
+export async function requestEmailSignup(emailValue, departmentValue) {
   ensureEmailConfigured();
   const { email, normalized } = normalizeEmail(emailValue);
+  const department = typeof departmentValue === 'string' ? departmentValue.trim() : '';
+  if (!DEPARTMENTS.includes(department)) {
+    throw new ValidationError({ department: `Select a department or course: ${DEPARTMENTS.join(', ')}.` });
+  }
   const alreadyHasAccount = await User.exists({ emailNormalized: normalized });
   const hasPendingSignup = await SignupRequest.exists({ googleEmailNormalized: normalized, status: 'pending' });
   if (!alreadyHasAccount && !hasPendingSignup) {
     const token = await issueToken({
       purpose: 'verify-signup-email',
       emailNormalized: normalized,
+      department,
       expiresIn: VERIFY_TTL_MS,
     });
     try {
@@ -99,6 +105,7 @@ export async function verifySignupEmail(rawToken) {
         googleSub: null,
         googleEmail: email,
         googleEmailNormalized: token.emailNormalized,
+        department: token.department,
         emailVerifiedAt: now,
         pendingRole,
         status: 'pending',

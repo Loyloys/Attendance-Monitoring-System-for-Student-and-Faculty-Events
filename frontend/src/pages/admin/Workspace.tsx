@@ -1,7 +1,7 @@
 import { useEffect, useCallback, useRef, useState } from 'react';
 import {
   Activity, AlertCircle, Archive, ArrowRight, CalendarDays, CheckCircle2,
-  ClipboardCheck, Download, Edit3, FileCheck, FileText, KeyRound, Plus, Search, Trash2, UserCheck, Users, X,
+  Download, Edit3, FileCheck, FileText, KeyRound, Plus, Search, Trash2, UserCheck, Users, X,
 } from 'lucide-react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { AuthService } from '../../data/authService';
@@ -14,7 +14,6 @@ import {
   updateUser, useAdminState,
   type AdminEvent, type AdminRole, type AdminState, type AdminUserAccount,
   type AdminUserRegistrationDetail, type AdminEventRegistrant, type AttendanceStatus, type EventAudience,
-  type AccountStatus,
 } from '../../data/adminStore';
 import Button from '../../components/common/Button';
 import { StatusBadge } from '../../components/common/StatusBadge';
@@ -25,11 +24,13 @@ import { eventDateTimeInputToIso, isoToEventDateTimeInput } from '../../utils/ev
 import {
   findActiveEventNameDuplicate,
   hasCompleteFreshVenueLocation,
+  confirmedVenueCoordinates,
   savedVenueSelection,
 } from '../../utils/eventFormRules';
 
 import MapVenuePicker, { type Coordinate } from '../../components/admin/MapVenuePicker';
-import UseMyLocation from '../../components/admin/UseMyLocation';
+import UseMyLocation, { type DetectedLocation } from '../../components/admin/UseMyLocation';
+import EventStatusControl from '../../components/admin/EventStatusControl';
 import AdminAnnouncementsSection from './AnnouncementsSection';
 import SettingsSection from './SettingsSection';
 import { DEPARTMENTS, normalizeDepartment } from '../../utils/departments';
@@ -60,7 +61,7 @@ type EventForm = {
   department: string;
   method: AdminEvent['method'];
   cutoff: string;
-  status: AdminEvent['status'];
+  status: AdminEventRequest['status'];
   /**
    * Whether eligible students and faculty must register before checking in.
    *
@@ -74,8 +75,6 @@ type EventForm = {
   /** Whether this event counts toward a person's attendance percentage. */
   requiredForAttendance: boolean;
   /** GST004: optional venue geofence. All three must be filled to enable it. */
-  venueLatitude?: number;
-  venueLongitude?: number;
   venueRadiusMeters?: number;
   geofenceType: 'circle' | 'polygon';
   geofencePolygon: Coordinate[];
@@ -85,7 +84,7 @@ type EventForm = {
 const emptyUserForm: UserForm = { name: '', username: '', email: '', contact: '', role: 'Student', department: '', password: '' };
 const emptyEventForm: EventForm = {
   name: '', description: '', date: '', start: '08:00', end: '16:00', venue: '', organizer: 'College of Technologies',
-  audience: 'All', department: 'College of Technologies', method: 'QR Code', cutoff: '08:15', status: 'Approved',
+  audience: 'All', department: 'College of Technologies', method: 'QR Code', cutoff: '08:15', status: 'published',
   // Registration defaults to OFF. It is a restriction on attendees, so it is
   // opted into deliberately rather than switched on by default - the previous
   // default made every admin-created event demand registration.
@@ -213,7 +212,7 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, onDelete, adding, del
     </div>
     {venues.length === 0 && (
       <p className="mt-3 text-xs leading-5 text-[#64748B]" data-testid="saved-venue-empty">
-        No saved venues yet. Choose a location on the map and save it to make it reusable here.
+        No saved venues yet. Save a venue name to reuse it; event coordinates must be captured from your current location.
       </p>
     )}
     {selected?.note && (
@@ -226,26 +225,14 @@ function VenuePicker({ venues, selectedId, onApply, onAdd, onDelete, adding, del
   </div>;
 }
 
-function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, venueSelectedId, setVenueSelectedId, setVenueError, venueError, addingVenue, saveCurrentAsVenue, deletingVenue, deleteVenueMessage, onDeleteVenue, mapPickerEnabled, isEditing }: { form: EventForm; setForm: React.Dispatch<React.SetStateAction<EventForm>>; onSubmit: () => void; onClose: () => void; error: string; saving: boolean; venues: SavedVenue[]; venueSelectedId: string; setVenueSelectedId: (id: string) => void; setVenueError: (message: string) => void; venueError: string; addingVenue: boolean; saveCurrentAsVenue: (name?: string) => Promise<boolean>; deletingVenue: boolean; deleteVenueMessage: string; onDeleteVenue: (venue: SavedVenue) => void; mapPickerEnabled: boolean; isEditing: boolean }) {
+function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, venueSelectedId, setVenueSelectedId, setVenueError, venueError, addingVenue, saveCurrentAsVenue, deletingVenue, deleteVenueMessage, onDeleteVenue, mapPickerEnabled, confirmedVenueLocation, onLocationConfirmed, isEditing }: { form: EventForm; setForm: React.Dispatch<React.SetStateAction<EventForm>>; onSubmit: () => void; onClose: () => void; error: string; saving: boolean; venues: SavedVenue[]; venueSelectedId: string; setVenueSelectedId: (id: string) => void; setVenueError: (message: string) => void; venueError: string; addingVenue: boolean; saveCurrentAsVenue: (name?: string) => Promise<boolean>; deletingVenue: boolean; deleteVenueMessage: string; onDeleteVenue: (venue: SavedVenue) => void; mapPickerEnabled: boolean; confirmedVenueLocation: DetectedLocation | null; onLocationConfirmed: (location: DetectedLocation | null) => void; isEditing: boolean }) {
   const set = <K extends keyof EventForm>(key: K, value: EventForm[K]) => setForm({ ...form, [key]: value });
   const minEventDate = isEditing ? undefined : todayInManila();
   const minRegistrationDeadline = isEditing ? undefined : isoToEventDateTimeInput(new Date().toISOString());
   const applyVenue = (venue: SavedVenue | null) => {
     if (!venue) return;
-    if (!isEditing) {
-      setForm(current => ({ ...current, ...savedVenueSelection(venue.name) }));
-      return;
-    }
-    const hasCoords = venue.latitude !== null && venue.longitude !== null && venue.radiusMeters !== null;
-    setForm(current => ({
-      ...current,
-      venue: venue.name,
-      venueLatitude: hasCoords ? venue.latitude! : current.venueLatitude,
-      venueLongitude: hasCoords ? venue.longitude! : current.venueLongitude,
-      venueRadiusMeters: hasCoords ? venue.radiusMeters! : current.venueRadiusMeters,
-      geofenceType: hasCoords ? 'circle' : current.geofenceType,
-      geofencePolygon: hasCoords ? [] : current.geofencePolygon,
-    }));
+    onLocationConfirmed(null);
+    setForm(current => ({ ...current, ...savedVenueSelection(venue.name) }));
   };
   return <Modal title="Schedule event" description="Set event details, attendance method, and automatic late cut-off." onClose={onClose}><form onSubmit={event => { event.preventDefault(); if (!saving) onSubmit(); }} className="grid gap-4 sm:grid-cols-2">
     <label className="sm:col-span-2"><span className={labelClass}>Event name</span><input className={inputClass} value={form.name} onChange={event => set('name', event.target.value)} required /></label>
@@ -258,21 +245,14 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
     <label><span className={labelClass}>Start time</span><input type="time" className={inputClass} value={form.start} onChange={event => set('start', event.target.value)} required /></label>
     <label><span className={labelClass}>End time</span><input type="time" className={inputClass} value={form.end} onChange={event => set('end', event.target.value)} required /></label>
     <label><span className={labelClass}>Cut-off time</span><input type="time" className={inputClass} value={form.cutoff} onChange={event => set('cutoff', event.target.value)} required /></label>
-    {/*
-      Stage 1 (event status). The domain has exactly two STORED statuses:
-      `published` and `cancelled` (see backend EVENT_STATUSES). `Approved`,
-      `Ongoing` and `Completed` are DERIVED from the event's own clock by
-      serializeAdminEvent, and they all mean the same stored value: published.
-
-      There is deliberately no "Pending" option. The previous build offered one,
-      but the request mapper collapsed every non-cancelled status to
-      `published`, so choosing "Pending" silently PUBLISHED the event - an
-      unapproved event went live to every student. Removing the option is the
-      honest fix: a stored pending/proposal state does not exist in this domain,
-      and inventing one here would bypass approval rather than implement it.
-    */}
-    <label><span className={labelClass}>Event status</span><select className={inputClass} value={form.status} onChange={event => set('status', event.target.value as EventForm['status'])}><option>Approved</option><option>Ongoing</option><option>Completed</option><option>Cancelled</option></select></label>
-    <label><span className={labelClass}>Attendance method</span><select className={inputClass} value={form.method} onChange={event => set('method', event.target.value as EventForm['method'])}><option>QR Code</option></select></label>
+    <EventStatusControl
+      isEditing={isEditing}
+      value={form.status}
+      onChange={status => set('status', status)}
+      inputClassName={inputClass}
+      labelClassName={labelClass}
+    />
+    <label><span className={labelClass}>Attendance method</span><input className={`${inputClass} cursor-default`} value={form.method} readOnly aria-readonly="true" data-testid="attendance-method" /></label>
     <label><span className={labelClass}>Audience</span><select className={inputClass} value={form.audience} onChange={event => set('audience', event.target.value as EventAudience)}><option>All</option><option>Student</option><option>Faculty</option>{DEPARTMENTS.map(department => <option key={department}>{department}</option>)}</select></label>
     <label><span className={labelClass}>Department / group</span><input className={`${inputClass} cursor-not-allowed bg-slate-100 text-slate-500`} value={form.department} readOnly required /></label>
     {/*
@@ -314,70 +294,28 @@ function EventEditor({ form, setForm, onSubmit, onClose, error, saving, venues, 
       error={venueError}
       deleteMessage={deleteVenueMessage}
     />
-    {mapPickerEnabled && (
-      <MapVenuePicker
-        venue={form.venueLatitude !== undefined && form.venueLongitude !== undefined ? { latitude: form.venueLatitude, longitude: form.venueLongitude } : undefined}
-        polygon={form.geofencePolygon}
-        onVenueSelected={selection => {
-          setForm(current => ({
-            ...current,
-            // A map click supplies coordinates without a place name, so keep any
-            // venue name the organizer already typed instead of wiping it.
-            ...(selection.name ? { venue: selection.name } : {}),
-            venueLatitude: selection.latitude,
-            venueLongitude: selection.longitude,
-          }));
-          if (isEditing) setVenueSelectedId('');
-          setVenueError('');
-        }}
-      />
-    )}
-
-    <div className="sm:col-span-2">
-      <div className="grid grid-cols-2 gap-4">
-        <label>
-          <span className={labelClass}>Venue latitude</span>
-          <input
-            className={inputClass}
-            type="number"
-            step="any"
-            min="-90"
-            max="90"
-            value={form.venueLatitude ?? ''}
-            onChange={event => set('venueLatitude', event.target.value === '' ? undefined : Number(event.target.value))}
-          />
-        </label>
-        <label>
-          <span className={labelClass}>Venue longitude</span>
-          <input
-            className={inputClass}
-            type="number"
-            step="any"
-            min="-180"
-            max="180"
-            value={form.venueLongitude ?? ''}
-            onChange={event => set('venueLongitude', event.target.value === '' ? undefined : Number(event.target.value))}
-          />
-        </label>
-      </div>
-    </div>
+    <MapVenuePicker
+      venue={confirmedVenueLocation ?? undefined}
+      enabled={mapPickerEnabled}
+    />
     <div className="sm:col-span-2">
       <UseMyLocation
+        key={venueSelectedId}
         policy={{ maxAccuracyMeters: 100, maxAgeSeconds: 120 }}
         onApply={(location) => {
+          onLocationConfirmed(location);
           setForm(current => ({
             ...current,
-            venueLatitude: location.latitude,
-            venueLongitude: location.longitude,
+            requiresFreshVenueLocation: true,
           }));
         }}
       />
     </div>
-    <label><span className={labelClass}>Attendance boundary</span><select className={inputClass} value={form.geofenceType} onChange={event => setForm(current => ({ ...current, geofenceType: event.target.value as EventForm['geofenceType'], geofencePolygon: event.target.value === 'polygon' ? current.geofencePolygon : [] }))}><option value="circle">Circular fence</option>{isEditing && form.geofenceType === 'polygon' && <option value="polygon">Existing polygon fence</option>}</select></label>
+    <label><span className={labelClass}>Attendance boundary</span><input className={`${inputClass} cursor-default`} value={form.geofenceType === 'circle' ? 'Circular fence' : 'Existing polygon fence'} readOnly aria-readonly="true" data-testid="attendance-boundary" /></label>
 
-    {form.geofenceType === 'circle' && <label><span className={labelClass}>Check-in radius (metres)</span><input className={inputClass} type="number" min="1" max="100000" value={form.venueRadiusMeters ?? ''} onChange={event => set('venueRadiusMeters', event.target.value === '' ? undefined : Number(event.target.value))} />{form.venueRadiusMeters === undefined && <span className="mt-1 block text-xs text-[#64748B]">A radius is required to enforce the circular fence.</span>}</label>}
+    {form.geofenceType === 'circle' && <label><span className={labelClass}>Check-in radius (metres)</span><input className={inputClass} type="number" min="1" max="100000" value={form.venueRadiusMeters ?? ''} onChange={event => setForm(current => ({ ...current, venueRadiusMeters: event.target.value === '' ? undefined : Number(event.target.value), requiresFreshVenueLocation: true }))} />{form.venueRadiusMeters === undefined && <span className="mt-1 block text-xs text-[#64748B]">A radius is required to enforce the circular fence.</span>}</label>}
     {form.geofenceType === 'polygon' && <p className="text-xs leading-5 text-[#64748B]">This existing polygon fence is preserved for the event. New polygon fences are no longer available.</p>}
-    {form.geofenceType === 'circle' && <p className="text-xs leading-5 text-[#64748B]">The selected coordinates are the circular fence center. Saved venues provide only a name; set fresh coordinates and a radius for each new event.</p>}
+    {form.geofenceType === 'circle' && <p className="text-xs leading-5 text-[#64748B]">The confirmed GPS coordinates are the circular fence center. Saved venues provide only a name; confirm a fresh location and set a radius before saving a new fence.</p>}
     {error && <p className="rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-sm text-rose-200 sm:col-span-2">{error}</p>}
     <div className="flex justify-end gap-3 sm:col-span-2"><Button variant="glass" onClick={onClose} disabled={saving}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Schedule event'}</Button></div>
   </form></Modal>;
@@ -433,7 +371,7 @@ function UserRegistrationDetails({ accountId, onClose }: { accountId: string; on
 
 function UsersSection({ users }: { users: AdminUserAccount[] }) {
   const [filter, setFilter] = useState<'All' | AdminRole>('All');
-  const [statusFilter, setStatusFilter] = useState<'All' | AccountStatus>('All');
+  const [statusFilter, setStatusFilter] = useState<'All' | 'Active' | 'Archived'>('All');
   const [participationFilter, setParticipationFilter] = useState<'All' | 'Registered' | 'NoRegistrations'>('All');
   const [query, setQuery] = useState('');
   const [detailAccountId, setDetailAccountId] = useState<string | null>(null);
@@ -500,7 +438,7 @@ function UsersSection({ users }: { users: AdminUserAccount[] }) {
     <div className="flex flex-col gap-3 lg:flex-row">
       <div className="relative min-w-0 flex-1"><Search size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#94A3B8]" /><input aria-label="Search users" className={inputClass + ' pl-10'} value={query} onChange={event => setQuery(event.target.value)} placeholder="Search name, ID, email, or department" /></div>
       <select aria-label="Filter by role" className={inputClass + ' lg:w-40'} value={filter} onChange={event => setFilter(event.target.value as typeof filter)}><option>All</option><option>Student</option><option>Faculty</option><option>Admin</option></select>
-      <select aria-label="Filter by account status" className={inputClass + ' lg:w-44'} value={statusFilter} onChange={event => setStatusFilter(event.target.value as typeof statusFilter)}><option value="All">All statuses</option><option>Active</option><option>Inactive</option><option>Archived</option></select>
+      <select aria-label="Filter by account status" className={inputClass + ' lg:w-44'} value={statusFilter} onChange={event => setStatusFilter(event.target.value as typeof statusFilter)}><option value="All">All statuses</option><option>Active</option><option>Archived</option></select>
       <select aria-label="Filter by event participation" className={inputClass + ' lg:w-52'} value={participationFilter} onChange={event => setParticipationFilter(event.target.value as typeof participationFilter)}><option value="All">All event activity</option><option value="Registered">Registered for events</option><option value="NoRegistrations">No event registrations</option></select>
     </div>
     <p role="status" aria-live="polite" data-testid="user-results-count" className="text-xs text-[#64748B]">Showing {filtered.length} of {users.length} accounts</p>
@@ -537,10 +475,9 @@ function UsersSection({ users }: { users: AdminUserAccount[] }) {
 }
 
 /**
- * AD003.3: review of email-only signup requests. The applicant submitted only
- * a verified Google email; the administrator assigns the account ID and one of
- * the five departments here, and approval is what creates the User. Rejection
- * never creates one.
+ * AD003.3: review of signup requests. Applicants submit a verified email and
+ * requested department; the administrator confirms the department, assigns
+ * the account ID and role, and approval creates the User. Rejection never does.
  */
 function SignupRequestsSection() {
   const [status, setStatus] = useState<'pending' | 'approved' | 'rejected'>('pending');
@@ -568,13 +505,13 @@ function SignupRequestsSection() {
   // The inferred pending role is preselected; an unmatched request starts blank
   // so the administrator must choose one deliberately.
   const defaultRole = (request: AdminSignupRequest) => (request.pendingRole === 'student' ? 'Student' : request.pendingRole === 'faculty' ? 'Faculty' : '');
-  const formFor = (request: AdminSignupRequest) => forms[request.id] ?? { accountId: request.accountId || '', department: '', role: defaultRole(request) };
+  const formFor = (request: AdminSignupRequest) => forms[request.id] ?? { accountId: request.accountId || '', department: request.department || '', role: defaultRole(request) };
   const setFormFor = (request: AdminSignupRequest, patch: Partial<{ accountId: string; department: string; role: string }>) =>
     setForms(current => ({
       ...current,
       [request.id]: {
         accountId: current[request.id]?.accountId ?? request.accountId ?? '',
-        department: current[request.id]?.department ?? '',
+        department: current[request.id]?.department ?? request.department ?? '',
         role: current[request.id]?.role ?? defaultRole(request),
         ...patch,
       },
@@ -644,7 +581,7 @@ function SignupRequestsSection() {
       <div className="flex min-w-0 flex-col justify-between gap-3 lg:flex-row lg:items-center">
         <div className="min-w-0">
           <h2 className="font-bold text-[#10203B]">Signup requests</h2>
-          <p className="break-words text-xs leading-5 text-[#64748B]">Applicants submit only their email or verified Google identity. Approval assigns the account ID, department and role; manual applicants verify email first.</p>
+          <p className="break-words text-xs leading-5 text-[#64748B]">Applicants submit a verified email and requested department. Confirm the department, assign the account ID and role, then approve to create the account.</p>
         </div>
         <div className="signup-status-tabs-container w-full rounded-xl border border-[#E2E3DF] bg-[#FAF9F5] p-1 lg:w-60 lg:flex-none">
           <div className="signup-status-tabs">
@@ -665,11 +602,11 @@ function SignupRequestsSection() {
               <table role="table" aria-label="Signup requests" className="block w-full table-fixed text-left text-sm 2xl:table">
                 <thead role="rowgroup" className="hidden border-b border-[#E2E3DF] bg-[#FAF9F5] text-xs uppercase tracking-wider text-[#64748B] 2xl:table-header-group">
                   <tr role="row">
-                    <th role="columnheader" className="w-[28%] px-5 py-4">Applicant</th>
-                    <th role="columnheader" className="w-[18%] px-5 py-4">Requested</th>
+                    <th role="columnheader" className="w-[27%] px-5 py-4">Applicant</th>
+                    <th role="columnheader" className="w-[17%] px-5 py-4">Requested</th>
                     <th role="columnheader" className="w-[14%] px-5 py-4">Inferred role</th>
-                    {status === 'pending' && <th role="columnheader" className="w-[25%] px-5 py-4">Assign account</th>}
-                    <th role="columnheader" className="w-[15%] px-5 py-4 text-right">{status === 'pending' ? 'Actions' : 'Outcome'}</th>
+                    {status === 'pending' && <th role="columnheader" className="w-[23%] px-5 py-4">Confirm account</th>}
+                    <th role="columnheader" className="w-[19%] px-5 py-4 text-right">{status === 'pending' ? 'Actions' : 'Outcome'}</th>
                   </tr>
                 </thead>
                 <tbody role="rowgroup" className="block divide-y divide-[#E2E3DF] 2xl:table-row-group">
@@ -684,7 +621,7 @@ function SignupRequestsSection() {
                           {request.accountId && <p className="break-words text-xs text-[#64748B]">{request.status === 'pending' ? 'Verified account ID suggestion:' : 'Assigned account ID:'} {request.accountId}</p>}
                         </div>
                       </td>
-                      <td role="cell" className="grid grid-cols-[6rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-5 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Requested</span><span className="text-xs text-[#64748B]">{request.createdAt ? new Date(request.createdAt).toLocaleString() : '—'}</span></td>
+                      <td role="cell" className="grid grid-cols-[6rem_minmax(0,1fr)] items-start gap-3 2xl:table-cell 2xl:px-5 2xl:py-4"><span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Requested</span><div className="text-xs text-[#64748B]"><p>{request.createdAt ? new Date(request.createdAt).toLocaleString() : '—'}</p><p className="mt-1 font-semibold text-[#10203B]">Department: {request.department || 'Not selected'}</p></div></td>
                       <td role="cell" className="grid grid-cols-[6rem_minmax(0,1fr)] items-center gap-3 2xl:table-cell 2xl:px-5 2xl:py-4">
                         <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Inferred role</span>
                         {request.pendingRole
@@ -693,10 +630,10 @@ function SignupRequestsSection() {
                       </td>
                       {status === 'pending' && (
                         <td role="cell" className="grid min-w-0 grid-cols-[6rem_minmax(0,1fr)] items-start gap-3 sm:col-span-2 2xl:table-cell 2xl:px-5 2xl:py-4">
-                          <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Assign account</span>
+                          <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">Confirm account</span>
                           <div className="grid min-w-0 w-full gap-3 2xl:max-w-96">
                             <label><span className={labelClass}>Account ID</span><input className={inputClass} value={formFor(request).accountId} onChange={event => setFormFor(request, { accountId: event.target.value })} placeholder="e.g. 2401117404" data-testid="signup-account-id" /></label>
-                            <label><span className={labelClass}>Department / course</span><select className={inputClass} value={formFor(request).department} onChange={event => setFormFor(request, { department: event.target.value })} data-testid="signup-department"><option value="" disabled>Select department or program</option>{DEPARTMENTS.map(option => <option key={option} value={option}>{option}</option>)}</select></label>
+                            <label><span className={labelClass}>Confirm department / course</span><select className={inputClass} value={formFor(request).department} onChange={event => setFormFor(request, { department: event.target.value })} data-testid="signup-department"><option value="" disabled>Select department or program</option>{DEPARTMENTS.map(option => <option key={option} value={option}>{option}</option>)}</select></label>
                             <label><span className={labelClass}>Role</span><select className={inputClass} value={formFor(request).role} onChange={event => setFormFor(request, { role: event.target.value })} data-testid="signup-role"><option value="" disabled>Assign a role</option><option>Student</option><option>Faculty</option></select></label>
                           </div>
                         </td>
@@ -705,9 +642,9 @@ function SignupRequestsSection() {
                         <span className="text-xs font-semibold text-[#64748B] 2xl:hidden">{status === 'pending' ? 'Actions' : 'Outcome'}</span>
                         {status === 'pending'
                           ? (
-                            <div className="grid grid-cols-2 gap-2 2xl:flex 2xl:justify-end">
-                              <Button variant="glass" className="min-h-11 justify-center" onClick={() => void reject(request)} disabled={busyId === request.id} data-testid="signup-reject">Reject</Button>
-                              <Button className="min-h-11 justify-center" onClick={() => void approve(request)} disabled={busyId === request.id} data-testid="signup-approve">Approve</Button>
+                            <div className="flex min-w-0 flex-wrap gap-2 2xl:justify-end">
+                              <Button variant="glass" className="!px-3 !py-2 text-xs whitespace-nowrap" onClick={() => void reject(request)} disabled={busyId === request.id} data-testid="signup-reject">Reject</Button>
+                              <Button className="!px-3 !py-2 text-xs whitespace-nowrap" onClick={() => void approve(request)} disabled={busyId === request.id} data-testid="signup-approve">Approve</Button>
                             </div>
                           )
                           : status === 'approved'
@@ -808,6 +745,7 @@ function EventsSection() {
   const [filter, setFilter] = useState<'All' | 'Student organization' | 'Faculty'>('All');
   const [editing, setEditing] = useState<AdminEvent | null | undefined>(undefined);
   const [form, setForm] = useState<EventForm>(emptyEventForm);
+  const [confirmedVenueLocation, setConfirmedVenueLocation] = useState<DetectedLocation | null>(null);
   const [error, setError] = useState('');
   /**
    * Saved venues are templates the picker OFFERS. Nothing here applies one to
@@ -854,42 +792,22 @@ function EventsSection() {
     .sort((a, b) => b.date.localeCompare(a.date));
 
 
-  const openCreate = () => { setEditing(null); setForm({ ...emptyEventForm, id: crypto.randomUUID() }); setError(''); setCalendarNotice(null); setVenueSelectedId(''); setVenueError(''); setVenueDeleteMessage(''); };
+  const openCreate = () => { setEditing(null); setForm({ ...emptyEventForm, id: crypto.randomUUID() }); setConfirmedVenueLocation(null); setError(''); setCalendarNotice(null); setVenueSelectedId(''); setVenueError(''); setVenueDeleteMessage(''); };
   const openEdit = (event: AdminEvent) => {
     setEditing(event);
+    setConfirmedVenueLocation(null);
     setVenueSelectedId('');
     setVenueError('');
     setVenueDeleteMessage('');
-    setForm({ id: event.id, name: event.name, description: event.description, date: event.date, start: event.start, end: event.end, venue: event.venue, organizer: event.organizer, audience: event.audience, department: event.department, method: event.method, cutoff: event.cutoff, status: event.status,
+    setForm({ id: event.id, name: event.name, description: event.description, date: event.date, start: event.start, end: event.end, venue: event.venue, organizer: event.organizer, audience: event.audience, department: event.department, method: event.method, cutoff: event.cutoff, status: event.status === 'Cancelled' ? 'cancelled' : 'published',
       // BOTH FLAGS ARE REPOPULATED, so create -> save -> reopen shows what was
       // actually stored. The deadline arrives as an ISO instant and is trimmed to
       // the `datetime-local` shape the input expects.
       registrationRequired: event.registrationRequired,
       registrationDeadline: event.registrationDeadline ? isoToEventDateTimeInput(event.registrationDeadline) : '',
       requiredForAttendance: false,
-      // The venue geofence MUST be repopulated when editing a saved event.
-      //
-      // These three were omitted, so opening a geofenced event rendered the
-      // check-in zone BLANK - the administrator could not see, verify or correct
-      // where an existing event's fence actually was.
-      //
-      // WHAT THIS WAS NOT. It did NOT delete the fence on save: an absent field
-      // fails the server's `supplied !== 0 && supplied !== 3` check, so nothing
-      // is written and the stored values survive. An earlier comment here
-      // claimed it silently removed location verification; that was wrong, and
-      // the consequence is corrected here rather than left overstated.
-      //
-      // The real damage was the confusing middle case: the form looked empty,
-      // so an administrator correcting ONE field got "Enter the venue latitude,
-      // longitude and radius together", and retyping all three replaced a
-      // configured fence they had never been shown.
-      //
-      // Left `undefined` (blank) rather than defaulted to 0, because "no geofence
-      // configured" must stay distinguishable from "geofence at null island".
-      // Covered by "nothing is written until saving, and a confirmed location
-      // then survives a reopen" in e2e/10-admin-location.spec.ts.
-      venueLatitude: event.venueLatitude,
-      venueLongitude: event.venueLongitude,
+      // Existing fence settings are preserved by omitting coordinates unless a
+      // new GPS reading is explicitly confirmed in this form.
       venueRadiusMeters: event.venueRadiusMeters,
       geofenceType: event.geofenceType || 'circle',
       geofencePolygon: event.geofencePolygon || [],
@@ -898,21 +816,9 @@ function EventsSection() {
     setError('');
     setCalendarNotice(null);
   };
-  /**
-   * "Add venue": saves the coordinates currently typed into the form as a
-   * reusable template.
-   *
-   * It saves what is on screen and nothing else, and it deliberately does NOT
-   * touch the event: the event is saved separately by "Schedule event", so
-   * saving a venue can never quietly change an event that already exists. A
-   * geofence needs all three values, so an incomplete one is refused here with
-   * the same rule the event write contract uses.
-   */
+  /** Save a venue name; only an explicitly confirmed GPS reading may be stored with it. */
   const saveCurrentAsVenue = async (typedName?: string): Promise<boolean> => {
     const name = (typedName ?? '').trim();
-    const latitude = form.venueLatitude;
-    const longitude = form.venueLongitude;
-    const radius = form.venueRadiusMeters;
     if (!name) {
       setVenueError('Enter a venue name before saving.');
       return false;
@@ -926,21 +832,18 @@ function EventsSection() {
     try {
       const saved = await eventApi.createSavedVenue({
         name,
-        // Carried over so the "approximate coordinates" wording survives the
-        // round trip instead of having to be retyped.
         note: '',
-        latitude: latitude ?? null,
-        longitude: longitude ?? null,
-        radiusMeters: radius ?? null,
+        latitude: confirmedVenueLocation?.latitude ?? null,
+        longitude: confirmedVenueLocation?.longitude ?? null,
+        radiusMeters: confirmedVenueLocation ? form.venueRadiusMeters ?? null : null,
         defaultRequiredAttendanceMinutes: null,
       });
       setVenues(current => [...current.filter(venue => venue.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name)));
       setVenueSelectedId(saved.id);
       setVenueError('');
       setVenueDeleteMessage('');
-      if (!editing) {
-        setForm(current => ({ ...current, ...savedVenueSelection(saved.name) }));
-      }
+      setConfirmedVenueLocation(null);
+      setForm(current => ({ ...current, ...savedVenueSelection(saved.name) }));
       return true;
     } catch (caught) {
       setVenueError(caught instanceof Error ? caught.message : 'The venue could not be saved.');
@@ -965,7 +868,7 @@ function EventsSection() {
       setDeletingVenue(false);
     }
   };
-  const requestFromForm = (value: EventForm): AdminEventRequest => ({
+  const requestFromForm = (value: EventForm, isEditing: boolean, confirmedLocation: DetectedLocation | null): AdminEventRequest => ({
     ...(value.id ? { id: value.id } : {}),
     name: value.name.trim(),
     description: value.description.trim(),
@@ -976,15 +879,11 @@ function EventsSection() {
     audience: value.audience.toLowerCase() as AdminEventRequest['audience'],
     method: 'qr',
     cutoff: value.cutoff,
-    /*
-      Stage 1: only `cancelled` is stored as itself. Every other display status
-      means "published" in the database, because `published` is the single
-      non-cancelled STORED state and Approved/Ongoing/Completed are derived from
-      the event's own clock. Any status that is not in the stored set is
-      refused here rather than being silently coerced to `published`, so a new
-      status can never reach the server as an unintended publication.
-    */
-    status: value.status === 'Cancelled' ? 'cancelled' : 'published',
+    status: isEditing ? value.status : 'published',
+    ...confirmedVenueCoordinates(confirmedLocation),
+    ...(confirmedLocation && value.geofenceType === 'circle'
+      ? { venueRadiusMeters: value.venueRadiusMeters }
+      : {}),
     // Two independent flags, each under its own key. Blank means "no deadline",
     // which is sent as null so the server stores a genuinely absent deadline
     // rather than an invalid one.
@@ -993,11 +892,6 @@ function EventsSection() {
     requiredForAttendance: false,
     // Duration-based attendance qualification is disabled from this form.
     requiredAttendanceMinutes: null,
-    // GST004: sent only when all three are set, so the server sees either a
-    // complete fence or an explicit clear, never a half-configured one.
-    venueLatitude: value.venueLatitude,
-    venueLongitude: value.venueLongitude,
-    venueRadiusMeters: value.venueRadiusMeters,
     geofenceType: value.geofenceType,
     geofencePolygon: value.geofencePolygon,
   });
@@ -1013,11 +907,19 @@ function EventsSection() {
       setError('Choose a registration deadline that is now or in the future, or leave it blank.');
       return;
     }
-    if (!editing && form.requiresFreshVenueLocation && !hasCompleteFreshVenueLocation(form)) {
-      setError('Set a fresh venue location and check-in radius before scheduling this event. Saved venue coordinates are not reused.');
+    if (form.requiresFreshVenueLocation && !confirmedVenueLocation) {
+      setError('Use my current location and confirm the reading before saving this venue location.');
       return;
     }
-    if (form.status !== 'Cancelled') {
+    if (confirmedVenueLocation && form.geofenceType === 'circle' && !hasCompleteFreshVenueLocation({
+      venueLatitude: confirmedVenueLocation.latitude,
+      venueLongitude: confirmedVenueLocation.longitude,
+      venueRadiusMeters: form.venueRadiusMeters,
+    })) {
+      setError('Confirm a valid current location and set a check-in radius before saving the circular attendance boundary.');
+      return;
+    }
+    if (form.status !== 'cancelled') {
       const duplicate = findActiveEventNameDuplicate(form.name, serverEvents, editing?.id);
       if (duplicate) {
         setError(`An upcoming or ongoing event named "${duplicate.name.trim()}" already exists.`);
@@ -1030,7 +932,7 @@ function EventsSection() {
     setQrNotice('');
     setCalendarNotice(null);
     try {
-      const request = requestFromForm(form);
+      const request = requestFromForm(form, Boolean(editing), confirmedVenueLocation);
       if (editing) request.revision = editing.revision;
       const saved = editing
         ? await eventApi.updateAdminEvent(editing.id, request)
@@ -1108,12 +1010,12 @@ function EventsSection() {
     <div className="flex flex-wrap gap-2"><button type="button" onClick={() => setFilter('All')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'All' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>All events</button><button type="button" onClick={() => setFilter('Student organization')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'Student organization' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>Student events</button><button type="button" onClick={() => setFilter('Faculty')} className={`rounded-xl px-4 py-2 text-xs font-semibold ${filter === 'Faculty' ? 'bg-[#FFF1E6] text-[#9A3412] ring-1 ring-inset ring-[#F97316]/25' : 'bg-[#FAF9F5] text-[#10203B]/50'}`}>Faculty events</button></div>
     <div className="grid gap-4 lg:grid-cols-2">{visible.map(event => <article key={event.id} className={panelClass + ' p-5'}><div className="flex items-start justify-between gap-4"><div><div className="flex flex-wrap items-center gap-2"><span className="text-[10px] font-bold uppercase tracking-[0.15em] text-[#94A3B8]">{event.id}</span><StatusBadge status={statusTone(event.status)}>{event.status}</StatusBadge></div><h2 className="mt-2 text-lg font-bold text-[#10203B]">{event.name}</h2><p className="mt-1 text-sm leading-6 text-[#10203B]/50">{event.description}</p></div><span className="rounded-xl bg-[#FFF1E6] p-2.5 text-[#C2410C]"><CalendarDays size={19} /></span></div><div className="mt-5 grid grid-cols-2 gap-3 text-sm"><div><p className="text-xs text-[#94A3B8]">Date & time</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.date} · {event.start}–{event.end}</p></div><div><p className="text-xs text-[#94A3B8]">Venue</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.venue}</p></div><div><p className="text-xs text-[#94A3B8]">Attendance</p><p className="mt-1 font-semibold text-[#10203B]/75">{event.method} · {event.identifierRange}</p></div><div><p className="text-xs text-[#94A3B8]">Late cut-off</p><p className="mt-1 font-semibold text-amber-700">{event.cutoff}</p></div></div><div className="mt-5 flex flex-wrap justify-end gap-2 border-t border-[#E2E3DF] pt-4"><Button variant="glass" className="px-3 py-2 text-xs" onClick={() => openEdit(event)}><Edit3 size={14} /> Edit</Button>{event.status !== 'Cancelled' && event.status !== 'Completed' && <Button variant="glass" className="px-3 py-2 text-xs text-rose-700 hover:text-rose-800" onClick={() => cancel(event)}><X size={14} /> Cancel</Button>}{event.status !== 'Cancelled' && <Button variant="glass" className="px-3 py-2 text-xs text-emerald-700 hover:text-emerald-800" onClick={async () => { try { await eventApi.issueEventCertificates(event.id); } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to issue certificates.'); } }}><FileCheck size={14} /> Certificates</Button>}
 {event.status !== 'Cancelled' && <Button variant="glass" className="px-3 py-2 text-xs text-sky-700 hover:text-sky-800" onClick={() => openRegistrants(event)}><Users size={14} /> Registrants</Button>}
-{!event.archivedAt && event.status !== 'Cancelled' && <Button className="px-4 py-2 text-sm font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300" onClick={() => archive(event)}><Archive size={15} /> Archive</Button>}
+{!event.archivedAt && <Button className="px-4 py-2 text-sm font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300" onClick={() => archive(event)}><Archive size={15} /> Archive</Button>}
 </div>{/* GST006: the QR panel is its own block so it never inherits the button row's flex layout. */}{event.method === 'QR Code' && <EventQrPanel eventId={event.id} eventName={event.name} admin />}</article>)}</div>
     {visible.length === 0 && <EmptyState message="No events match this submission filter." />}
 
 
-    {editing !== undefined && <EventEditor form={form} setForm={setForm} onSubmit={() => void save()} onClose={() => setEditing(undefined)} error={error} saving={saving} venues={venues} venueSelectedId={venueSelectedId} setVenueSelectedId={setVenueSelectedId} venueError={venueError} addingVenue={addingVenue} saveCurrentAsVenue={saveCurrentAsVenue} setVenueError={setVenueError} deletingVenue={deletingVenue} deleteVenueMessage={venueDeleteMessage} onDeleteVenue={venue => void deleteSavedVenue(venue)} mapPickerEnabled={mapPickerEnabled} isEditing={Boolean(editing)} />}
+    {editing !== undefined && <EventEditor form={form} setForm={setForm} onSubmit={() => void save()} onClose={() => setEditing(undefined)} error={error} saving={saving} venues={venues} venueSelectedId={venueSelectedId} setVenueSelectedId={setVenueSelectedId} venueError={venueError} addingVenue={addingVenue} saveCurrentAsVenue={saveCurrentAsVenue} setVenueError={setVenueError} deletingVenue={deletingVenue} deleteVenueMessage={venueDeleteMessage} onDeleteVenue={venue => void deleteSavedVenue(venue)} mapPickerEnabled={mapPickerEnabled} confirmedVenueLocation={confirmedVenueLocation} onLocationConfirmed={setConfirmedVenueLocation} isEditing={Boolean(editing)} />}
     {registrantsEvent && (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
         <div className="w-full max-w-3xl rounded-2xl bg-white p-6 shadow-xl">
@@ -1293,7 +1195,6 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
   const counts = {
     present: visibleRows.filter(row => row.status === 'Present').length,
     late: visibleRows.filter(row => row.status === 'Late').length,
-    absent: visibleRows.filter(row => row.status === 'Absent').length,
   };
   useEffect(() => {
     let active = true;
@@ -1377,17 +1278,16 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
       <div>
         <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Statistics · Event / department</p>
         <h1 className="mt-2 text-3xl font-black text-[#10203B]">Attendance reports</h1>
-        <p className="mt-1 text-sm text-[#64748B]">Generate summaries with Present, Late, Absent, and totals.</p>
+        <p className="mt-1 text-sm text-[#64748B]">Generate summaries with Present, Late, and total records.</p>
       </div>
       <div className="grid grid-cols-1 gap-2 sm:flex sm:flex-wrap">
         <Button className="w-full sm:w-auto" variant="glass" onClick={() => void previewPdf('Student')} disabled={previewLoading}><Download size={15} /> Student PDF</Button>
         <Button className="w-full sm:w-auto" variant="glass" onClick={() => void previewPdf('Faculty')} disabled={previewLoading}><Download size={15} /> Faculty PDF</Button>
       </div>
     </div>
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
       <Metric label="Present" value={counts.present} tone="green" icon={CheckCircle2} />
       <Metric label="Late" value={counts.late} tone="amber" icon={Activity} />
-      <Metric label="Absent" value={counts.absent} tone="rose" icon={AlertCircle} />
       <Metric label="Records" value={visibleRows.length} tone="blue" icon={FileText} />
     </div>
     <div className={panelClass + ' p-4 sm:p-5'}>
@@ -1451,7 +1351,6 @@ export function ReportsSection({ state, onNavigate }: { state: AdminState; onNav
 function DashboardSection({ state, onNavigate }: { state: AdminState; onNavigate: (section: AdminSection) => void }) {
   const live = getLiveEvent(state);
   const counts = live ? getAttendanceCounts(live.id, state) : { present: 0, late: 0, absent: 0, total: 0 };
-  const upcoming = state.events.filter(event => event.status === 'Approved');
   const [calendarStatus, setCalendarStatus] = useState<{ configured: boolean; calendarIdConfigured: boolean; connected: boolean; enabled: boolean; settingAvailable: boolean; missing: string[] } | null>(null);
   useEffect(() => {
     let active = true;
@@ -1472,19 +1371,8 @@ function DashboardSection({ state, onNavigate }: { state: AdminState; onNavigate
   const calendarUrl = 'https://calendar.google.com/calendar/u/0/r';
   const calendarEnabled = calendarStatus?.enabled !== false;
   return <section className="space-y-6"><div className="flex flex-col justify-between gap-4 md:flex-row md:items-end"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#C2410C]">Administrator workspace</p><h1 className="mt-2 text-3xl font-black text-[#10203B]">Attendance dashboard</h1><p className="mt-1 text-sm text-[#64748B]">Monitor live attendance, manage accounts, schedule events, and review reports.</p></div><div className="flex flex-wrap gap-2"><GoogleCalendarLink url={calendarEnabled && calendarStatus?.connected ? calendarUrl : null} reason={calendarEnabled ? 'permission_unavailable' : 'calendar_disabled'} authorizeUrl={calendarEnabled && calendarStatus?.configured && !calendarStatus.connected ? eventApi.googleCalendarAuthorizeUrl() : undefined} onConnect={event => { event.preventDefault(); onNavigate('settings'); }} loading={!calendarStatus} /><Button variant="glass" onClick={() => onNavigate('users')}><Users size={16} /> Users</Button><Button onClick={() => onNavigate('events')}><Plus size={16} /> Create event</Button></div></div>
-    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"><Metric label="Present" value={counts.present} tone="green" icon={CheckCircle2} /><Metric label="Late" value={counts.late} tone="amber" icon={Activity} /><Metric label="Absent" value={counts.absent} tone="rose" icon={AlertCircle} /><Metric label="Active events" value={state.events.filter(event => event.status === 'Ongoing' || event.status === 'Approved').length} tone="blue" icon={CalendarDays} /></div>
-    <div className="grid gap-5 xl:grid-cols-[1.3fr_1fr]"><section className={panelClass + ' p-5'}><div className="mb-5 flex items-center justify-between"><div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#94A3B8]">Live event</p><h2 className="mt-1 text-xl font-bold text-[#10203B]">{live?.name || 'No ongoing event'}</h2></div>{live && <StatusBadge status="warning">{live.status}</StatusBadge>}</div>{live ? <><div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4"><div><p className="text-xs text-[#94A3B8]">Venue</p><p className="mt-1 font-semibold text-[#10203B]/75">{live.venue}</p></div><div><p className="text-xs text-[#94A3B8]">Date</p><p className="mt-1 font-semibold text-[#10203B]/75">{live.date}</p></div><div><p className="text-xs text-[#94A3B8]">Cut-off</p><p className="mt-1 font-semibold text-amber-200">{live.cutoff}</p></div><div><p className="text-xs text-[#94A3B8]">Method</p><p className="mt-1 font-semibold text-[#10203B]/75">{live.method}</p></div></div><div className="mt-5 h-2 overflow-hidden rounded-full bg-[#FAF9F5]"><div className="h-full rounded-full bg-[#C2410C]" style={{ width: `${counts.total ? Math.round(((counts.present + counts.late) / counts.total) * 100) : 0}%` }} /></div><p className="mt-2 text-xs text-[#64748B]">{counts.total} attendance records update as scans are recorded.</p><Button variant="glass" className="mt-5" onClick={() => onNavigate('attendance')}>Open attendance monitor <ArrowRight size={15} /></Button></> : <EmptyState message="Create or approve an event to begin live attendance monitoring." />}</section>
-      {/*
-        Stage 1: this used to be an "Approval queue" of events with status
-        `Pending`. No event can hold that status - the domain stores only
-        `published` and `cancelled` - so the queue was permanently empty and the
-        `Approve` button beside it could never appear. It is replaced by the
-        scheduled-events list, which is real. Adding a genuine proposal state
-        would be a new domain rule and needs its own approval, not a silent
-        invention here.
-      */}
-      <section className={panelClass + ' p-5'}><div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#94A3B8]">Schedule</p><h2 className="mt-1 text-xl font-bold text-[#10203B]">Approved, not yet started</h2></div><span className="rounded-full bg-amber-400/10 px-2.5 py-1 text-xs font-bold text-amber-200">{upcoming.length}</span></div>{upcoming.length ? <div className="space-y-3">{upcoming.slice(0, 5).map(event => <div key={event.id} className="flex items-center justify-between gap-3 rounded-xl border border-[#E2E3DF] p-3"><div className="min-w-0"><p className="truncate text-sm font-semibold text-[#10203B]">{event.name}</p><p className="text-xs text-[#64748B]">{event.date} · {event.start}–{event.end}</p></div><button type="button" onClick={() => onNavigate('events')} className="rounded-lg p-2 text-[#64748B] hover:bg-[#FFF1E6] hover:text-[#C2410C]" title="Open event"><ArrowRight size={16} /></button></div>)}</div> : <EmptyState message="No approved events are scheduled." />}</section></div>
-    <section className={panelClass + ' p-5'}><div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#94A3B8]">Required administration</p><h2 className="mt-1 text-xl font-bold text-[#10203B]">Workspace shortcuts</h2></div></div><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{([{ id: 'users', label: 'Manage users', text: 'Accounts and RBAC', icon: Users }, { id: 'events', label: 'Manage events', text: 'Schedule and approve', icon: CalendarDays }, { id: 'attendance', label: 'Monitor attendance', text: 'Correct records', icon: ClipboardCheck }, { id: 'reports', label: 'Generate reports', text: 'PDF reports', icon: FileText }] as const).map(item => <button type="button" key={item.id} onClick={() => onNavigate(item.id)} className="flex items-center gap-3 rounded-xl border border-[#E2E3DF] p-4 text-left transition hover:border-[#F97316] hover:bg-sky-50"><span className="rounded-lg bg-[#FFF1E6] p-2 text-[#C2410C]"><item.icon size={17} /></span><span><span className="block text-sm font-semibold text-[#10203B]">{item.label}</span><span className="block text-xs text-[#64748B]">{item.text}</span></span></button>)}</div></section>
+    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3"><Metric label="Present" value={counts.present} tone="green" icon={CheckCircle2} /><Metric label="Late" value={counts.late} tone="amber" icon={Activity} /><Metric label="Active events" value={state.events.filter(event => event.status === 'Ongoing' || event.status === 'Approved').length} tone="blue" icon={CalendarDays} /></div>
+    <div className="grid gap-5"><section className={panelClass + ' p-5'}><div className="mb-5 flex items-center justify-between"><div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#94A3B8]">Live event</p><h2 className="mt-1 text-xl font-bold text-[#10203B]">{live?.name || 'No ongoing event'}</h2></div>{live && <StatusBadge status="warning">{live.status}</StatusBadge>}</div>{live ? <><div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4"><div><p className="text-xs text-[#94A3B8]">Venue</p><p className="mt-1 font-semibold text-[#10203B]/75">{live.venue}</p></div><div><p className="text-xs text-[#94A3B8]">Date</p><p className="mt-1 font-semibold text-[#10203B]/75">{live.date}</p></div><div><p className="text-xs text-[#94A3B8]">Cut-off</p><p className="mt-1 font-semibold text-amber-200">{live.cutoff}</p></div><div><p className="text-xs text-[#94A3B8]">Method</p><p className="mt-1 font-semibold text-[#10203B]/75">{live.method}</p></div></div><div className="mt-5 h-2 overflow-hidden rounded-full bg-[#FAF9F5]"><div className="h-full rounded-full bg-[#C2410C]" style={{ width: `${counts.total ? Math.round(((counts.present + counts.late) / counts.total) * 100) : 0}%` }} /></div><p className="mt-2 text-xs text-[#64748B]">{counts.total} attendance records update as scans are recorded.</p><Button variant="glass" className="mt-5" onClick={() => onNavigate('attendance')}>Open attendance monitor <ArrowRight size={15} /></Button></> : <EmptyState message="Create or approve an event to begin live attendance monitoring." />}</section></div>
   </section>;
 }
 

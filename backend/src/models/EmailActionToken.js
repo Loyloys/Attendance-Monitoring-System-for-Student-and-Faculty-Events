@@ -5,6 +5,7 @@ const emailActionTokenSchema = new mongoose.Schema({
   _id: { type: String, required: true },
   purpose: { type: String, enum: ['verify-signup-email', 'set-application-password'], required: true },
   emailNormalized: { type: String, required: true },
+  department: { type: String, default: '', maxlength: 150 },
   signupRequestId: { type: String, default: null },
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   expiresAt: { type: Date, required: true },

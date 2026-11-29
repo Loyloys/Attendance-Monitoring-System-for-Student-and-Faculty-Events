@@ -1,5 +1,12 @@
 import type { EventRecord, UserRole } from '../types/eventAttendance';
 
+export const eventStatusLabel = (status: EventRecord['status']): string => ({
+  upcoming: 'Approved',
+  ongoing: 'Ongoing',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
+}[status]);
+
 /**
  * Event-card wording, kept apart from the component so it can be unit-tested
  * directly.

@@ -11,6 +11,7 @@ import {
   setup,
   teardown,
 } from './helpers.js';
+import { decryptSecret } from '../src/utils/secretBox.js';
 
 const messages = [];
 
@@ -48,14 +49,21 @@ function actionToken(message) {
   return match[1];
 }
 
-test('manual email verification is single-use and infers exact roles only after ownership verification', async () => {
+test('manual email verification retains the requested department and infers roles only after verification', async () => {
   const applicant = agent();
-  const requested = await send(applicant, 'post', '/api/auth/email/signup/', { email: 'Alice@student.buksu.edu.ph' });
+  const missingDepartment = await send(applicant, 'post', '/api/auth/email/signup/', { email: 'missing@student.buksu.edu.ph' });
+  assert.equal(missingDepartment.status, 400, JSON.stringify(missingDepartment.body));
+  assert.ok(Object.hasOwn(missingDepartment.body, 'department'));
+  const invalidDepartment = await send(applicant, 'post', '/api/auth/email/signup/', { email: 'invalid@student.buksu.edu.ph', department: 'BSIT' });
+  assert.equal(invalidDepartment.status, 400, JSON.stringify(invalidDepartment.body));
+  assert.ok(Object.hasOwn(invalidDepartment.body, 'department'));
+  const requested = await send(applicant, 'post', '/api/auth/email/signup/', { email: 'Alice@student.buksu.edu.ph', department: 'BSFT' });
   assert.equal(requested.status, 202);
   assert.equal(messages.length, 1);
   assert.equal(await getModels().SignupRequest.countDocuments({}), 0);
   assert.equal(await getModels().User.countDocuments({}), 0);
   const tokenRecord = await getModels().EmailActionToken.findOne({ purpose: 'verify-signup-email' }).lean();
+  assert.equal(tokenRecord.department, 'BSFT');
   assert.notEqual(tokenRecord._id, actionToken(messages[0]));
 
   const verified = await send(applicant, 'post', '/api/auth/email/verify/', { token: actionToken(messages[0]) });
@@ -63,6 +71,7 @@ test('manual email verification is single-use and infers exact roles only after 
   const signup = await getModels().SignupRequest.findOne({ googleEmailNormalized: 'alice@student.buksu.edu.ph' }).lean();
   assert.equal(signup.provider, 'email');
   assert.equal(signup.pendingRole, 'student');
+  assert.equal(signup.department, 'BSFT');
   assert.ok(signup.emailVerifiedAt);
   assert.equal(await getModels().User.countDocuments({}), 0);
   assert.equal((await applicant.get('/api/auth/me/')).status, 401);
@@ -72,7 +81,7 @@ test('manual email verification is single-use and infers exact roles only after 
   assert.equal(reused.status, 401);
 
   const outside = agent();
-  await send(outside, 'post', '/api/auth/email/signup/', { email: 'review@elsewhere.example' });
+  await send(outside, 'post', '/api/auth/email/signup/', { email: 'review@elsewhere.example', department: 'BSAT' });
   const outsideToken = actionToken(messages[1]);
   const unverifiedCount = await getModels().SignupRequest.countDocuments({});
   assert.equal(unverifiedCount, 1);
@@ -82,7 +91,7 @@ test('manual email verification is single-use and infers exact roles only after 
   assert.equal(outsideRequest.pendingRole, '');
 
   const expired = agent();
-  await send(expired, 'post', '/api/auth/email/signup/', { email: 'expiry@faculty.buksu.edu.ph' });
+  await send(expired, 'post', '/api/auth/email/signup/', { email: 'expiry@faculty.buksu.edu.ph', department: 'BSET' });
   const expiredToken = actionToken(messages[2]);
   await getModels().EmailActionToken.updateOne(
     { purpose: 'verify-signup-email', emailNormalized: 'expiry@faculty.buksu.edu.ph' },
@@ -94,7 +103,7 @@ test('manual email verification is single-use and infers exact roles only after 
 
 test('approval creates an account and sends one-use password setup without creating a session', async () => {
   const applicant = agent();
-  await send(applicant, 'post', '/api/auth/email/signup/', { email: 'ready@student.buksu.edu.ph' });
+  await send(applicant, 'post', '/api/auth/email/signup/', { email: 'ready@student.buksu.edu.ph', department: 'BSEMC' });
   const verificationToken = actionToken(messages[0]);
   const verified = await send(applicant, 'post', '/api/auth/email/verify/', { token: verificationToken });
   assert.equal(verified.status, 200);
@@ -103,8 +112,9 @@ test('approval creates an account and sends one-use password setup without creat
   const admin = await login('ADM-EMAIL');
   const approval = await send(admin.agent, 'post', `/api/admin/signup-requests/${signup._id}/approve/`, {
     accountId: 'STU-EMAIL-1',
-    department: 'IT',
+    department: 'BSEMC',
     role: 'Student',
+    revision: signup.revision,
   });
   assert.equal(approval.status, 201, JSON.stringify(approval.body));
   assert.equal(messages.length, 2);
@@ -115,7 +125,7 @@ test('approval creates an account and sends one-use password setup without creat
   assert.equal(user.passwordHash, null);
   assert.equal(user.authProviders.includes('google'), false);
   assert.equal(user.approvalStatus, 'approved');
-  assert.equal(Boolean(await getModels().UserProfile.exists({ userId: user._id, role: 'student', department: 'IT' })), true);
+  assert.equal(Boolean(await getModels().UserProfile.exists({ userId: user._id, role: 'student', department: 'BSEMC' })), true);
 
   const setupToken = actionToken(messages[1]);
   const setup = await send(applicant, 'post', '/api/auth/password/setup/', { token: setupToken, password: 'campus-password-strong' });
@@ -128,13 +138,14 @@ test('approval creates an account and sends one-use password setup without creat
   assert.equal((await login('STU-EMAIL-1', 'campus-password-strong')).user.role, 'student');
   assert.ok(adminRecord.user);
 
-  await send(applicant, 'post', '/api/auth/email/signup/', { email: 'expired-link@faculty.buksu.edu.ph' });
+  await send(applicant, 'post', '/api/auth/email/signup/', { email: 'expired-link@faculty.buksu.edu.ph', department: 'IT' });
   await send(applicant, 'post', '/api/auth/email/verify/', { token: actionToken(messages[2]) });
   const expiredRequest = await getModels().SignupRequest.findOne({ googleEmailNormalized: 'expired-link@faculty.buksu.edu.ph' }).lean();
   await send(admin.agent, 'post', `/api/admin/signup-requests/${expiredRequest._id}/approve/`, {
     accountId: 'FAC-EMAIL-EXPIRED',
     department: 'BSEMC',
     role: 'Faculty',
+    revision: expiredRequest.revision,
   });
   const expiredSetupToken = actionToken(messages[3]);
   await getModels().EmailActionToken.updateOne(
@@ -150,7 +161,7 @@ test('approval creates an account and sends one-use password setup without creat
 
 test('rejection creates no account; admin OAuth setting is protected, persistent, and fails closed', async () => {
   const applicant = agent();
-  await send(applicant, 'post', '/api/auth/email/signup/', { email: 'reject@student.buksu.edu.ph' });
+  await send(applicant, 'post', '/api/auth/email/signup/', { email: 'reject@student.buksu.edu.ph', department: 'IT' });
   await send(applicant, 'post', '/api/auth/email/verify/', { token: actionToken(messages[0]) });
   const signup = await getModels().SignupRequest.findOne({ googleEmailNormalized: 'reject@student.buksu.edu.ph' }).lean();
   await createUser({ username: 'ADM-SET', role: 'admin' });
@@ -191,13 +202,22 @@ test('rejection creates no account; admin OAuth setting is protected, persistent
 test('admin can persist the public reCAPTCHA site key', async () => {
   await createUser({ username: 'ADM-CAPTCHA', role: 'admin' });
   const admin = await login('ADM-CAPTCHA');
+  const submittedSecret = 'admin-recaptcha-secret-never-returned';
   const saved = await send(admin.agent, 'put', '/api/admin/settings/recaptcha/', {
     enabled: false,
     siteKey: 'public-recaptcha-site-key',
+    secretKey: submittedSecret,
   });
   assert.equal(saved.status, 200);
   assert.equal(saved.body.siteKey, 'public-recaptcha-site-key');
+  assert.equal(saved.body.secretSource, 'admin');
   assert.equal((await request().get('/api/admin/settings/recaptcha/')).body.siteKey, 'public-recaptcha-site-key');
+  assert.doesNotMatch(JSON.stringify(saved.body), new RegExp(submittedSecret));
+  const secretSetting = await getModels().SystemSetting.findById('recaptcha_secret_key').lean();
+  assert.notEqual(secretSetting.value, submittedSecret);
+  assert.equal(decryptSecret(secretSetting.value), submittedSecret);
+  const auditEntries = await getModels().AuditLog.find({ action: 'settings_updated' }).lean();
+  assert.doesNotMatch(JSON.stringify(auditEntries), new RegExp(submittedSecret));
 
   const invalid = await send(admin.agent, 'put', '/api/admin/settings/recaptcha/', {
     enabled: false,

@@ -64,6 +64,15 @@ afterEach(() => {
 });
 
 describe('ReportsSection', () => {
+  it('omits the Absent summary card while retaining the other report totals', () => {
+    render(<ReportsSection state={emptyState} onNavigate={vi.fn()} />);
+
+    expect(screen.getByText('Present')).toBeInTheDocument();
+    expect(screen.getByText('Late')).toBeInTheDocument();
+    expect(screen.getByText('Records')).toBeInTheDocument();
+    expect(screen.queryByText('Absent')).not.toBeInTheDocument();
+  });
+
   it('keeps the existing PDF download action and filename behavior', async () => {
     let downloadName = '';
     let downloadHref = '';

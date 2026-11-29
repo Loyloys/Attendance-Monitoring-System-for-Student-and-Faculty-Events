@@ -22,7 +22,7 @@ import {
 } from '../services/adminService.js';
 
 import { archiveLegacyBrowserState } from '../services/legacyBrowserImportService.js';
-import { googleOAuthStatus, googleSignInClientIdStatus, googleClientIdStatus, setGoogleClientId, resetGoogleClientId, setGoogleOAuthStatus, recaptchaStatus, setRecaptchaStatus, mapPickerStatus, setMapPickerStatus, googleCalendarSettingStatus, setGoogleCalendarSettingStatus, pushNotificationsSettingStatus, setPushNotificationsSettingStatus, firebaseWebConfigStatus, setFirebaseWebConfig, resetFirebaseWebConfig } from '../services/systemSettingsService.js';
+import { googleOAuthStatus, googleSignInClientIdStatus, googleClientIdStatus, setGoogleClientSettings, resetGoogleClientId, setGoogleOAuthStatus, recaptchaStatus, setRecaptchaStatus, mapPickerStatus, setMapPickerStatus, googleCalendarSettingStatus, setGoogleCalendarSettingStatus, pushNotificationsSettingStatus, setPushNotificationsSettingStatus, firebaseWebConfigStatus, setFirebaseWebConfig, resetFirebaseWebConfig } from '../services/systemSettingsService.js';
 import { googleDriveConnectionStatus, resetGoogleDriveIntegration, saveAttendanceReportToDrive, setGoogleDriveEnabled } from '../services/googleDriveService.js';
 import { pushNotificationConfiguration } from '../services/pushNotificationService.js';
 import { createAnnouncement, listAnnouncements } from '../services/announcementService.js';
@@ -31,6 +31,7 @@ import { User } from '../models/index.js';
 import { AppError, NotFoundError, ValidationError } from '../utils/errors.js';
 import { SignupRequest } from '../models/index.js';
 import { recordAudit } from '../services/auditService.js';
+import { verifyGoogleCredentials } from '../services/googleOAuthService.js';
 import {
   sendAdminSettingsEmailCode,
   verifyAdminSettingsEmailCode,
@@ -113,7 +114,7 @@ export async function verifyAdminSettingsEmailCodeController(request, response) 
   });
 }
 
-// AD003.3: email-only pending signup requests (no User exists yet).
+// AD003.3: pending signup requests (no User exists yet).
 export async function signupRequests(request, response) {
   response.json(await listSignupRequests(request.query.status));
 }
@@ -155,12 +156,31 @@ export async function googleClientIdSettings(request, response) {
   response.json(status);
 }
 
+export async function verifyGoogleCredentialsController(request, response) {
+  response.json(await verifyGoogleCredentials(request.params.provider));
+}
+
 export async function updateGoogleClientIdSettings(request, response) {
   const provider = request.params.provider;
-  const status = await setGoogleClientId(provider, request.body?.clientId, request.user);
+  const body = request.body || {};
+  if (Object.keys(body).some(key => key !== 'secretKey' && /secret/i.test(key))) {
+    throw new AppError(400, 'Only the secretKey field is accepted for Google client secret configuration.');
+  }
+  if (body.secretKey !== undefined && typeof body.secretKey !== 'string') {
+    throw new AppError(400, 'A valid Google OAuth client secret string is required.');
+  }
+  const secretKey = typeof body.secretKey === 'string' ? body.secretKey.trim() : undefined;
+  if (secretKey !== undefined && secretKey.length > 512) {
+    throw new AppError(400, 'A valid Google OAuth client secret string is required.');
+  }
+  const status = await setGoogleClientSettings(
+    provider,
+    { clientId: body.clientId, secretKey },
+    request.user,
+  );
   const integration = { signin: 'google_oauth', drive: 'google_drive', calendar: 'google_calendar' }[provider];
   invalidateIntegrationStatus(integration, {}, { allUsers: true });
-  await recordSettingsChange(request.user, `Updated Google ${provider} Client ID setting.`);
+  await recordSettingsChange(request.user, `Updated Google ${provider} client settings.`);
   response.json(status);
 }
 
@@ -183,10 +203,23 @@ export async function recaptchaSettings(request, response) {
 }
 
 export async function updateRecaptchaSettings(request, response) {
-  if (Object.keys(request.body).some((key) => /secret/i.test(key))) {
-    throw new AppError(400, 'reCAPTCHA secrets can only be configured in the backend environment.');
+  const body = request.body || {};
+  if (Object.keys(body).some((key) => key !== 'secretKey' && /secret/i.test(key))) {
+    throw new AppError(400, 'Only the secretKey field is accepted for reCAPTCHA secret configuration.');
   }
-  const status = await setRecaptchaStatus(request.body.enabled, request.user, request.body.siteKey);
+  if (body.secretKey !== undefined && typeof body.secretKey !== 'string') {
+    throw new AppError(400, 'A valid reCAPTCHA secret key string is required.');
+  }
+  const secretKey = typeof body.secretKey === 'string' ? body.secretKey.trim() : undefined;
+  if (secretKey !== undefined && secretKey.length > 512) {
+    throw new AppError(400, 'A valid reCAPTCHA secret key string is required.');
+  }
+  const status = await setRecaptchaStatus(
+    body.enabled,
+    request.user,
+    body.siteKey,
+    secretKey,
+  );
   invalidateIntegrationStatus('recaptcha');
   await recordSettingsChange(request.user, 'Updated reCAPTCHA settings.');
   response.json(status);

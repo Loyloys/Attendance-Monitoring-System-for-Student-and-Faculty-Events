@@ -26,7 +26,11 @@ export const getCurrentUser = (): AuthUser | null => activeUser;
 
 export class AuthService {
   static async login(credentials: LoginCredentials): Promise<AuthUser> {
-    const user = await eventApi.login(credentials.email.trim(), credentials.password, credentials.recaptchaToken);
+    const user = await eventApi.login(
+      credentials.email.trim(),
+      credentials.password,
+      credentials.recaptchaToken,
+    );
     activeUser = user;
     return user;
   }
@@ -94,8 +98,8 @@ export class AuthService {
     return result;
   }
 
-  static async completeGoogleProfile(): Promise<{ status: 'signed_in' | 'signup_pending'; user?: AuthUser; message?: string }> {
-    const result = await eventApi.completeGoogleProfile();
+  static async completeGoogleProfile(department: string): Promise<{ status: 'signed_in' | 'signup_pending'; user?: AuthUser; message?: string }> {
+    const result = await eventApi.completeGoogleProfile(department);
     // AD003.3: a new signup stays pending with no session. Only a signed-in
     // (already-approved) account lands in the active session.
     if (result.status === 'signed_in' && result.user) activeUser = result.user;

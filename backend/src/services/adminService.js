@@ -20,7 +20,7 @@ import { nextNumericId } from '../utils/ids.js';
 import { stableCaseInsensitive } from '../utils/identifiers.js';
 import { sendPasswordSetupLink, resendPasswordSetup } from './emailSignupService.js';
 import { createDjangoPassword } from '../utils/passwords.js';
-import { effectiveEventStatus } from '../utils/events.js';
+import { eventStatusLabel } from '../utils/events.js';
 import { accountIdForVerifiedInstitutionalEmail, DEPARTMENTS, normalizeDepartment, pendingRoleForEmail } from '../utils/domain.js';
 import { serializeAdminEvents } from './eventService.js';
 import { serializeAdminAttendance, serializeAdminUser, serializeEventFeedback } from './adminSerializer.js';
@@ -143,7 +143,7 @@ export async function listUserEventRegistrations(accountId) {
         // it is still reported rather than silently dropped.
         eventName: event ? event.name : '(event no longer exists)',
         eventDate: event ? new Date(event.startsAt).toISOString().slice(0, 10) : null,
-        eventStatus: event ? event.status : null,
+        eventStatus: event ? eventStatusLabel(event) : null,
         // `registered` or `cancelled` - the registration itself.
         registrationStatus: registration.status,
         registeredAt: new Date(registration.registeredAt).toISOString(),
@@ -347,7 +347,7 @@ export async function updateAdminUser(accountId, data, actor) {
 }
 
 /**
- * AD003.3: email-only pending signup requests.
+ * AD003.3: pending signup requests.
  *
  * Lists SignupRequests (no User exists yet for these people). Reuse: the same
  * serializeAdminUser shape is NOT used here because there is no User/Profile;
@@ -392,8 +392,9 @@ export async function listSignupRequests(status = 'pending') {
 }
 
 /**
- * AD003.3: approve a pending signup request. The Admin assigns the role and
- * department/course here; only at approval is the User (+UserProfile) created.
+ * AD003.3: approve a pending signup request. The applicant's requested
+ * department is displayed as a suggestion. The Admin
+ * confirms the final department/course here; only approval creates the User.
  * The request is marked approved so a repeat approval cannot create a duplicate.
  */
 export async function approveSignupRequest(requestId, data, actor) {
@@ -413,10 +414,8 @@ export async function approveSignupRequest(requestId, data, actor) {
   if (!['student', 'faculty'].includes(role)) {
     throw new ValidationError({ role: 'Confirm or assign a public signup as Student or Faculty. Admin accounts must be created through Admin account management.' });
   }
-  // Department/course is ONLY assigned here, by an administrator, from the fixed
-  // list. It is never collected from the applicant, so a legacy or invented
-  // value (including one stored on an old request) is refused rather than
-  // silently creating an account with it.
+  // The final department/course is confirmed by an administrator from the fixed
+  // list. The request's applicant-selected value is a suggestion, not authority.
   const department = String(data.department || '').trim();
   if (!DEPARTMENTS.includes(department)) {
     throw new ValidationError({ department: `Select a department or course: ${DEPARTMENTS.join(', ')}.` });

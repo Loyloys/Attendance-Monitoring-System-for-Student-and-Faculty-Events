@@ -8,6 +8,7 @@ const router = Router();
 router.use('/admin', requireAdmin);
 router.route('/admin/events/').get(asyncRoute(controller.list)).post(asyncRoute(controller.list));
 router.route('/admin/events/:eventId/').get(asyncRoute(controller.detail)).patch(asyncRoute(controller.detail));
+router.post('/admin/events/:eventId/cancel/', asyncRoute(controller.cancel));
 router.route('/admin/events/:eventId/qr/').get(asyncRoute(controller.qr)).post(asyncRoute(controller.qr));
 router.post('/admin/events/:eventId/certificates/', reportGenerationLimiter, asyncRoute(controller.issue));
 router.get('/admin/events/:eventId/qr/status/', asyncRoute(controller.qrStatus));

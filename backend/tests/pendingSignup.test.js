@@ -10,10 +10,9 @@ after(teardown);
 
 const CLIENT_ID = '1234567890-test.apps.googleusercontent.com';
 
-async function googleSignupRequest(client, { claims = {} } = {}) {
-  // Mirrors the browser flow: open a session for the nonce, then submit a
-  // credential bound to that nonce, then confirm the request. The applicant
-  // sends NOTHING typed - the server takes the email from the verified token.
+async function googleSignupRequest(client, { claims = {}, department = 'IT' } = {}) {
+  // Mirrors the browser flow: open a session for the nonce, submit a credential
+  // bound to that nonce, then request an account with the chosen department.
   const start = await send(client, 'post', '/api/auth/google/session/', {});
   assert.equal(start.status, 200, JSON.stringify(start.body));
   __setGoogleTokenVerifier(async () => ({
@@ -32,7 +31,7 @@ async function googleSignupRequest(client, { claims = {} } = {}) {
   try {
     const started = await send(client, 'post', '/api/auth/google/', { credential: 'google-credential' });
     assert.equal(started.body.status, 'profile_incomplete', JSON.stringify(started.body));
-    const completed = await send(client, 'post', '/api/auth/google/complete-profile/', {});
+    const completed = await send(client, 'post', '/api/auth/google/complete-profile/', { department });
     return completed;
   } finally {
     __resetGoogleTokenVerifier();
@@ -54,12 +53,12 @@ test('AD003.3: Google profile completion stores a pending signup request without
   const request = await models.SignupRequest.findOne({ googleEmailNormalized: 'person@gmail.com' }).lean();
   assert.ok(request);
   assert.equal(request.status, 'pending');
-  assert.equal(request.department, '');
+  assert.equal(request.department, 'IT');
   // No session: the pending person reaches no attendance feature.
   assert.equal((await agent().get('/api/auth/me/')).status, 401);
 });
 
-test('AD003.3: each email-only signup is stored as its own pending request; no User is created', async () => {
+test('AD003.3: each Google signup is stored as its own pending request; no User is created', async () => {
   const identities = [
     { sub: 'google-sub-multi-1', email: 'new.user@gmail.com', name: 'Alpha User' },
     { sub: 'google-sub-multi-2', email: 'mine@gmail.com', name: 'Beta User' },
@@ -76,9 +75,9 @@ test('AD003.3: each email-only signup is stored as its own pending request; no U
     const stored = await models.SignupRequest.findOne({ googleSub: identity.sub }).lean();
     assert.ok(stored, `a pending request must be stored for ${identity.email}`);
     assert.equal(stored.status, 'pending');
-    // The applicant supplies nothing typed: accountId, department and phone stay empty.
+    // The applicant's department is retained; accountId and phone stay empty.
     assert.equal(stored.accountId, '');
-    assert.equal(stored.department, '');
+    assert.equal(stored.department, 'IT');
     assert.equal(stored.phone, '');
     assert.equal(stored.displayName, identity.name);
   }
@@ -86,7 +85,7 @@ test('AD003.3: each email-only signup is stored as its own pending request; no U
   assert.equal(await getModels().User.countDocuments({}), 0);
 });
 
-test('AD003.3: a client-sent department field is rejected; nothing is stored', async () => {
+test('signup requests accept a listed department and refuse an invented department', async () => {
   const client = agent();
   const started = await send(client, 'post', '/api/auth/google/session/', {});
   assert.equal(started.status, 200, JSON.stringify(started.body));
@@ -105,14 +104,17 @@ test('AD003.3: a client-sent department field is rejected; nothing is stored', a
   try {
     const authenticated = await send(client, 'post', '/api/auth/google/', { credential: 'google-credential' });
     assert.equal(authenticated.body.status, 'profile_incomplete', JSON.stringify(authenticated.body));
-    const completed = await send(client, 'post', '/api/auth/google/complete-profile/', { department: 'BSIT' });
-    assert.equal(completed.status, 400, JSON.stringify(completed.body));
-    assert.match(completed.body.department, /administrator/);
+    const invalid = await send(client, 'post', '/api/auth/google/complete-profile/', { department: 'BSIT' });
+    assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
+    assert.match(invalid.body.department, /Select a department or course/);
+    assert.equal(await getModels().SignupRequest.countDocuments({ googleSub: 'google-sub-dept-reject' }), 0);
+    const completed = await send(client, 'post', '/api/auth/google/complete-profile/', { department: 'BSEMC' });
+    assert.equal(completed.status, 202, JSON.stringify(completed.body));
   } finally {
     __resetGoogleTokenVerifier();
   }
   const models = getModels();
-  assert.equal(await models.SignupRequest.countDocuments({ googleSub: 'google-sub-dept-reject' }), 0);
+  assert.equal((await models.SignupRequest.findOne({ googleSub: 'google-sub-dept-reject' }).lean()).department, 'BSEMC');
   assert.equal(await models.User.countDocuments({ googleSub: 'google-sub-dept-reject' }), 0);
 });
 
@@ -210,8 +212,8 @@ test('AD003.3: an admin lists pending signup requests', async () => {
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   assert.ok(Array.isArray(listed.body));
   assert.ok(listed.body.some((row) => row.googleEmail === 'person@gmail.com' && row.emailVerified && row.status === 'pending' && row.pendingRole === ''));
-  // Nothing typed by the applicant, so accountId and department are empty until review.
-  assert.ok(listed.body.every((row) => row.accountId === '' && row.department === ''));
+  // The applicant's choice is visible for admin confirmation.
+  assert.ok(listed.body.every((row) => row.accountId === '' && row.department === 'IT'));
 });
 
 test('signup request IDs and inferred roles come only from verified supported institutional email', async () => {
@@ -288,6 +290,7 @@ test('signup request IDs and inferred roles come only from verified supported in
     accountId: 'STU-UNVERIFIED',
     department: 'IT',
     role: 'Student',
+    revision: byId.get('REQ-UNVERIFIED').revision,
   });
   assert.equal(unverifiedApproval.status, 400, JSON.stringify(unverifiedApproval.body));
   assert.equal(await models.User.exists({ accountId: 'STU-UNVERIFIED' }), null);
@@ -296,6 +299,7 @@ test('signup request IDs and inferred roles come only from verified supported in
     const missingId = await send(admin, 'post', `/api/admin/signup-requests/${id}/approve/`, {
       department: 'IT',
       role: 'Student',
+      revision: byId.get(id).revision,
     });
     assert.equal(missingId.status, 400, JSON.stringify(missingId.body));
     assert.ok(Object.hasOwn(missingId.body, 'accountId'));
@@ -311,7 +315,8 @@ test('AD003.3: admin approval creates the User with the assigned accountId, depa
   assert.equal(request.status, 'pending');
   const client = await adminAgent();
   const approved = await send(client, 'post', `/api/admin/signup-requests/${request._id}/approve/`, {
-    accountId: 'STU9001', department: 'IT', role: 'Student',
+    accountId: 'STU9001', department: 'BSEMC', role: 'Student',
+    revision: request.revision,
   });
   assert.equal(approved.status, 201, JSON.stringify(approved.body));
   assert.equal(approved.body.id, 'STU9001');
@@ -324,7 +329,7 @@ test('AD003.3: admin approval creates the User with the assigned accountId, depa
   const profile = await models.UserProfile.findOne({ userId: user._id }).lean();
   assert.equal(profile.displayName, 'Approve Me');
   assert.equal(profile.role, 'student');
-  assert.equal(profile.department, 'IT');
+  assert.equal(profile.department, 'BSEMC');
   const reviewed = await models.SignupRequest.findById(request._id).lean();
   assert.equal(reviewed.status, 'approved');
   assert.ok(reviewed.reviewedAt);
@@ -341,10 +346,12 @@ test('signup approval retains duplicate account ID protection', async () => {
 
   const approved = await send(admin, 'post', `/api/admin/signup-requests/${first._id}/approve/`, {
     accountId: 'STU-DUPLICATE-1', department: 'IT', role: 'Student',
+    revision: first.revision,
   });
   assert.equal(approved.status, 201, JSON.stringify(approved.body));
   const duplicate = await send(admin, 'post', `/api/admin/signup-requests/${second._id}/approve/`, {
     accountId: 'STU-DUPLICATE-1', department: 'BSEMC', role: 'Student',
+    revision: second.revision,
   });
   assert.equal(duplicate.status, 409, JSON.stringify(duplicate.body));
   assert.equal((await models.SignupRequest.findById(second._id).lean()).status, 'pending');
@@ -357,7 +364,7 @@ test('AD003.3: admin refusal marks the request rejected and creates no User', as
   const request = await models.SignupRequest.findOne({ googleSub: 'google-sub-reject-1' }).lean();
   assert.ok(request);
   const client = await adminAgent();
-  const refused = await send(client, 'post', `/api/admin/signup-requests/${request._id}/reject/`);
+  const refused = await send(client, 'post', `/api/admin/signup-requests/${request._id}/reject/`, { revision: request.revision });
   assert.equal(refused.status, 200, JSON.stringify(refused.body));
   assert.equal(refused.body.status, 'rejected');
   const reviewed = await models.SignupRequest.findById(request._id).lean();
@@ -381,7 +388,10 @@ test('AD003.3: approval refuses a missing accountId, department or role', async 
     { label: 'invented department', body: { accountId: 'STU9004', department: 'Bogus', role: 'Student' }, field: 'department' },
   ];
   for (const c of cases) {
-    const response = await send(client, 'post', `/api/admin/signup-requests/${request._id}/approve/`, c.body);
+    const response = await send(client, 'post', `/api/admin/signup-requests/${request._id}/approve/`, {
+      ...c.body,
+      revision: request.revision,
+    });
     assert.equal(response.status, 400, `${c.label}: ${JSON.stringify(response.body)}`);
     assert.ok(Object.hasOwn(response.body, c.field), `${c.label} must report the ${c.field} problem`);
   }
@@ -400,6 +410,7 @@ test('AD003.3: an already-reviewed request cannot be approved or rejected again'
   const client = await adminAgent();
   const approved = await send(client, 'post', `/api/admin/signup-requests/${request._id}/approve/`, {
     accountId: 'STU9005', department: 'IT', role: 'Student',
+    revision: request.revision,
   });
   assert.equal(approved.status, 201, JSON.stringify(approved.body));
   const again = await send(client, 'post', `/api/admin/signup-requests/${request._id}/approve/`, {

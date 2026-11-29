@@ -7,7 +7,7 @@ import mongoose from 'mongoose';
  * remain pending: verifying an email or Google identity alone must not grant an
  * application account or access, and no User account is created until Admin
  * approval. Manual requests are recorded only after the email token is verified.
- * The applicant never selects their role or department.
+ * The applicant may request a department/course, but never selects their role.
  *
  * Additive only: no existing collection, index, or document is touched. Index
  * creation for this model is approval-gated like AttendanceSession (see
@@ -29,8 +29,8 @@ const signupRequestSchema = new mongoose.Schema({
   accountId: { type: String, default: '', maxlength: 150 },
   accountIdNormalized: { type: String, default: '', index: true },
   displayName: { type: String, default: '', maxlength: 150 },
-  // Department/course is NEVER collected from the applicant. It is assigned
-  // from the fixed list (DEPARTMENTS) by an administrator during approval.
+  // Applicant's requested department/course from the fixed list (DEPARTMENTS).
+  // Admin review displays it as the suggested assignment and confirms it.
   department: { type: String, default: '', maxlength: 150 },
   phone: { type: String, default: '', maxlength: 40 },
   // Role inferred server-side only from a verified address (see

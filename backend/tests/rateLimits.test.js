@@ -19,9 +19,30 @@ function fakeMongoCollection() {
   return {
     buckets,
     createIndex: async () => 'traffic_limit_bucket_expiry',
-    findOneAndUpdate: async ({ _id }, update) => {
-      const current = buckets.get(_id) || { _id, ...update.$setOnInsert, hits: 0 };
-      current.hits += update.$inc.hits;
+    findOne: async ({ _id }) => {
+      const current = buckets.get(_id);
+      return current ? { ...current } : null;
+    },
+    findOneAndUpdate: async (filter, update, options = {}) => {
+      if (Array.isArray(update)) throw new Error('Update pipelines are unavailable.');
+      const { _id, ...conditions } = filter;
+      const existing = buckets.get(_id);
+      if (existing && !Object.entries(conditions).every(([key, expected]) => {
+        const actual = existing[key];
+        if (actual instanceof Date && expected instanceof Date) {
+          return actual.getTime() === expected.getTime();
+        }
+        return actual === expected;
+      })) return null;
+      if (!existing && !options.upsert) return null;
+
+      const current = existing || { _id, ...update.$setOnInsert };
+      if (update.$inc) {
+        for (const [key, increment] of Object.entries(update.$inc)) {
+          current[key] = (current[key] || 0) + increment;
+        }
+      }
+      if (update.$set) Object.assign(current, update.$set);
       buckets.set(_id, current);
       return { ...current };
     },
@@ -179,8 +200,25 @@ test('separate limiter instances share MongoDB-backed counters', async () => {
   assert.equal(collection.buckets.size, 1);
 });
 
+test('MongoDB burst throttles preserve the atomic token bucket without update pipelines', async () => {
+  const collection = fakeMongoCollection();
+  const store = createMongoRateLimitStore(collection);
+  const attempts = await Promise.all(
+    Array.from({ length: 6 }, () => store.consumeBurst('google-auth', 3, 10_000, 59_900)),
+  );
+  assert.equal(attempts.filter((attempt) => attempt.allowed).length, 3);
+  assert.equal(attempts.filter((attempt) => !attempt.allowed).length, 3);
+
+  const beforeRefill = await store.consumeBurst('google-auth', 3, 10_000, 60_000);
+  assert.equal(beforeRefill.allowed, false);
+
+  const afterRefill = await store.consumeBurst('google-auth', 3, 10_000, 69_900);
+  assert.equal(afterRefill.allowed, true);
+});
+
 test('rate-limit store failures fail closed with 503 and Retry-After', async (t) => {
-  t.mock.method(console, 'warn', () => {});
+  const events = [];
+  t.mock.method(console, 'error', (value) => events.push(JSON.parse(value)));
   const app = testApp(createRateLimiter({
     group: 'test-store-failure',
     windowMs: 60_000,
@@ -197,6 +235,11 @@ test('rate-limit store failures fail closed with 503 and Retry-After', async (t)
   });
   assert.equal(response.headers['retry-after'], '5');
   assert.equal(JSON.stringify(response.body).includes('private database details'), false);
+  assert.deepEqual(events, [{
+    event: 'rate_limit_store_failure',
+    group: 'test-store-failure',
+    errorName: 'Error',
+  }]);
 });
 
 test('one shared IP can serve 100 distinct login identifiers while one identifier stays capped across IPs', async () => {

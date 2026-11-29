@@ -15,7 +15,7 @@ import { EVENT_AUDIENCES, QR_PREFIX, QUALIFICATION_REASONS, geofenceFor } from '
 import { requiredMinutesFor } from '../utils/attendancePolicy.js';
 import { assertEventNameAvailable } from '../utils/eventNamePolicy.js';
 import { manilaDate, manilaWallClockToInstant } from '../utils/eventTimeZone.js';
-import { effectiveEventStatus, eventAllows, isCheckInOpen, isSupervisor, verifyAttendanceLocation } from '../utils/events.js';
+import { effectiveEventStatus, eventAllows, isCheckInOpen, isSupervisor, resolveEventStatusForWrite, verifyAttendanceLocation } from '../utils/events.js';
 import { polygonValidationError } from '../utils/geofence.js';
 import { serializeAdminEvent, serializeEventContext } from './eventSerializer.js';
 import { recordAudit } from './auditService.js';
@@ -130,7 +130,8 @@ export async function serializeEventsForUser(events, user, now = new Date()) {
 export async function serializeAdminEvents(events) {
   const profiles = await UserProfile.find({ userId: { $in: events.map((event) => event.organizerId) } }).lean();
   const byUser = new Map(profiles.map((profile) => [String(profile.userId), profile]));
-  return events.map((event) => serializeAdminEvent(event, byUser.get(String(event.organizerId))));
+  const now = new Date();
+  return events.map((event) => serializeAdminEvent(event, byUser.get(String(event.organizerId)), now));
 }
 
 /**
@@ -424,7 +425,7 @@ function parseLocalDateTime(date, time) {
 }
 
 function validateWriteValues(data, current = null, partial = false) {
-  const required = ['name', 'date', 'start', 'end', 'cutoff', 'venue', 'audience', 'method', 'status'];
+  const required = ['name', 'date', 'start', 'end', 'cutoff', 'venue', 'audience', 'method'];
   if (!partial) {
     const missing = required.filter((field) => data[field] === undefined);
     if (missing.length) throw new ValidationError(Object.fromEntries(missing.map((field) => [field, 'This field is required.'])));
@@ -450,7 +451,7 @@ function validateWriteValues(data, current = null, partial = false) {
     venue: data.venue !== undefined ? String(data.venue).trim() : current?.venue,
     geofenceType: data.geofenceType ?? current?.geofenceType ?? 'circle',
     audience: data.audience ?? current?.audience ?? 'all',
-    status: data.status ?? current?.status ?? 'published',
+    status: resolveEventStatusForWrite(data.status, current?.status, !current),
     attendanceMethod: data.method ?? current?.attendanceMethod ?? 'qr',
     // TWO INDEPENDENT QUESTIONS, TWO INDEPENDENT FIELDS.
     //
@@ -484,7 +485,6 @@ function validateWriteValues(data, current = null, partial = false) {
   if (!values.name || values.name.length > 180) throw new ValidationError({ name: 'Name is required and must not exceed 180 characters.' });
   if (!values.venue || values.venue.length > 180) throw new ValidationError({ venue: 'Venue is required and must not exceed 180 characters.' });
   if (!EVENT_AUDIENCES.includes(values.audience)) throw new ValidationError({ audience: 'Choose a valid audience.' });
-  if (!['published', 'cancelled'].includes(values.status)) throw new ValidationError({ status: 'Choose a valid status.' });
   // AD032: Faculty supervisor assignment (reuse existing `supervisors` field).
   // Accept either a single `supervisorId` or an array `supervisors` of user ids.
   // Empty/null clears the assignment. Omitted leaves existing untouched on edit.

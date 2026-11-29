@@ -9,6 +9,7 @@ import { archiveEvent, cancelEvent, createEvent, issueEventCertificatesForEvent,
 import { NotFoundError } from '../utils/errors.js';
 import { syncEventToCalendar } from '../services/googleCalendarService.js';
 import { recordAudit } from '../services/auditService.js';
+import { eventStatusLabel } from '../utils/events.js';
 
 export async function listRegistrants(request, response) {
   const eventId = request.params.eventId;
@@ -29,6 +30,7 @@ export async function listRegistrants(request, response) {
   const attendanceByAttendee = new Map(
     attendanceRecords.map((record) => [String(record.attendeeId), record]),
   );
+  const eventStatus = eventStatusLabel(event);
   return response.json(registrations.map((reg) => {
     const attendee = reg.attendeeId;
     const profile = profileByUser.get(String(attendee?._id || ''));
@@ -37,7 +39,7 @@ export async function listRegistrants(request, response) {
       eventId: reg.eventId,
       eventName: event.name,
       eventDate: event.startsAt ? new Date(event.startsAt).toISOString().slice(0, 10) : null,
-      eventStatus: event.status === 'cancelled' ? 'Cancelled' : event.startsAt > new Date() ? 'Approved' : event.endsAt < new Date() ? 'Completed' : 'Ongoing',
+      eventStatus,
       registrationStatus: reg.status,
       registeredAt: reg.registeredAt ? new Date(reg.registeredAt).toISOString() : null,
       attendee: {

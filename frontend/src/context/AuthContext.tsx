@@ -45,7 +45,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => { active = false; };
   }, []);
 
-  const login = async (identifier: string, password: string, recaptchaToken?: string) => {
+  const login = async (
+    identifier: string,
+    password: string,
+    recaptchaToken?: string,
+  ) => {
     const authenticated = await AuthService.login({ email: identifier, password, recaptchaToken });
     setUser(authenticated);
     return authenticated;

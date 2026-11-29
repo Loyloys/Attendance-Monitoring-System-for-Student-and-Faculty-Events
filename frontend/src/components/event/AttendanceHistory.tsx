@@ -12,8 +12,8 @@ const timeLabel = eventTimeLabel;
 export default function AttendanceHistory({ data, onDownload }: Props) {
   return <div className="space-y-6">
     <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><p className="app-label">Personal record</p><h1 className="app-page-title">My event attendance</h1><p className="app-page-subtitle">Only your own event attendance is shown here.</p></div><button type="button" onClick={onDownload} className="app-button-primary"><FileDown size={17} /> Export my PDF</button></div>
-    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[
-      ['Attendance percentage', `${data.summary.attendancePercentage}%`], ['Present', data.summary.present], ['Late', data.summary.late], ['Absent', data.summary.absent],
+    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">{[
+      ['Attendance percentage', `${data.summary.attendancePercentage}%`], ['Present', data.summary.present], ['Late', data.summary.late],
     ].map(([label, value]) => <div key={label} className="app-card p-5"><p className="text-3xl font-bold text-[#10203B]">{value}</p><p className="mt-2 text-[10px] font-semibold uppercase tracking-[0.15em] text-[#64748B]">{label}</p></div>)}</div>
     <section className="app-card overflow-hidden"><div className="border-b border-[#E2E3DF] p-6"><h2 className="app-section-title">Event attendance history</h2><p className="mt-1 text-xs text-[#64748B]">Present, late, and absent statuses are calculated by the server.</p></div><div className="app-table-wrap"><table className="app-table"><thead><tr><th>Event</th><th>Date and time</th><th>Status</th><th>Method</th><th>Recorded</th></tr></thead><tbody>{data.records.map(record => <tr key={record.id}><td className="font-semibold text-[#10203B]">{record.eventName}</td><td><span className="inline-flex items-center gap-2"><CalendarDays size={14} className="text-[#C2410C]" />{dateLabel(record.eventDate)} · {timeLabel(record.eventDate)}</span></td><td><Status status={record.status} /></td><td className="capitalize">{record.method === 'rfid' ? 'RFID / ID' : record.method}</td><td>{dateLabel(record.recordedAt)}</td></tr>)}</tbody></table></div>{!data.records.length && <div className="app-empty-state"><Clock3 size={30} className="text-[#CBD5E1]" /><p className="mt-3 text-sm text-[#64748B]">No event attendance has been recorded yet.</p></div>}</section>
     <p className="flex items-center gap-2 text-xs text-[#94A3B8]"><Download size={14} /> The PDF is generated on the server and always limited to your account.</p>
@@ -24,7 +24,7 @@ function Status({ status }: { status: 'present' | 'late' | 'absent' | 'pending' 
   const styles = {
     present: 'border-emerald-300 bg-emerald-100 text-emerald-900',
     late: 'border-amber-300 bg-amber-100 text-amber-900',
-    absent: 'border-rose-300 bg-rose-100 text-rose-900',
+    absent: 'border-rose-300 bg-rose-100 text-rose-900 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200',
     pending: 'border-slate-300 bg-slate-100 text-slate-800',
   };
   return <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-bold uppercase tracking-wider ${styles[status]}`}><CheckCircle2 size={12} />{status}</span>;

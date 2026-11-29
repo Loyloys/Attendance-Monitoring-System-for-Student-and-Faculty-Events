@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 
 const sourceDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-dotenv.config({ path: path.join(sourceDir, '.env') });
+const dotenvResult = dotenv.config({ path: path.join(sourceDir, '.env') });
+const recaptchaSecretSource = process.env.RECAPTCHA_SECRET_KEY?.trim() ? 'env' : 'missing';
 
 const booleanValue = (value, fallback = false) => {
   if (value === undefined) return fallback;
@@ -106,6 +107,7 @@ if (googleAccessPolicy === 'institutional' && !institutionalDomains.length) {
 export const env = Object.freeze({
   nodeEnvironment,
   isProduction: nodeEnvironment === 'production',
+  recaptchaSecretSource,
   port: numberValue(process.env.PORT, 8000),
   mongoUri: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/university_attendance',
   sessionSecret,

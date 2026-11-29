@@ -5,9 +5,11 @@ import { AuthService } from '../data/authService';
 import { eventApi, type GoogleSignInMode } from '../data/eventApi';
 import { useAuth } from '../context/AuthContext';
 import { useRateLimitCountdown } from '../utils/useRateLimitCountdown';
+import { DEPARTMENTS } from '../utils/departments';
 
 export default function Signup() {
   const [email, setEmail] = useState('');
+  const [department, setDepartment] = useState('');
   const [emailSetup, setEmailSetup] = useState<{ configured: boolean; missing: string[] } | null>(null);
   const [google, setGoogle] = useState<{ clientId: string; nonce: string } | null>(null);
   const [googleMode, setGoogleMode] = useState<GoogleSignInMode>('unavailable');
@@ -41,7 +43,7 @@ export default function Signup() {
     setError('');
     setNotice('');
     try {
-      const result = await eventApi.requestEmailSignup(email);
+      const result = await eventApi.requestEmailSignup(email, department);
       setNotice(result.message);
     } catch (caught) {
       if (startCountdown(caught)) setError('');
@@ -72,11 +74,12 @@ export default function Signup() {
   return <main className="auth-light flex min-h-screen items-center justify-center px-4 py-8">
     <section className="auth-light-card w-full max-w-lg px-6 py-8 sm:px-9">
       <Link to="/login" className="text-sm font-semibold text-slate-600 hover:text-orange-700">← Back to sign in</Link>
-      <header className="my-7 text-center"><p className="text-xs font-bold uppercase tracking-[0.18em] text-orange-600">COT Event Attendance</p><h1 className="auth-light-title mt-2">Create an account request</h1><p className="auth-light-subtitle mt-2">Provide only your email address. The application verifies ownership and an administrator assigns your account role.</p></header>
+      <header className="my-7 text-center"><p className="text-xs font-bold uppercase tracking-[0.18em] text-orange-600">COT Event Attendance</p><h1 className="auth-light-title mt-2">Create an account request</h1><p className="auth-light-subtitle mt-2">Provide your email address and choose your department or program. An administrator reviews your request and assigns your role.</p></header>
       {(rateLimitMessage || error) && <p role="alert" className="mb-4 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{rateLimitMessage || error}</p>}
       {notice && <p role="status" className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</p>}
       <form onSubmit={event => void requestEmailLink(event)} className="space-y-4">
         <label className="block text-sm font-semibold text-slate-700">Email address<input type="email" required autoComplete="email" maxLength={254} value={email} onChange={event => setEmail(event.target.value)} className="auth-light-input mt-1" placeholder="you@example.edu" /></label>
+        <label className="block text-sm font-semibold text-slate-700">Department / program<select required value={department} onChange={event => setDepartment(event.target.value)} className="auth-light-input mt-1"><option value="" disabled>Select your department or program</option>{DEPARTMENTS.map(option => <option key={option} value={option}>{option}</option>)}</select></label>
         <button disabled={busy || isCoolingDown || emailSetup?.configured === false} className="app-button-primary w-full disabled:cursor-not-allowed disabled:opacity-60">{busy ? 'Requesting…' : isCoolingDown ? rateLimitMessage : 'Send verification link'}</button>
       </form>
       {emailSetup && !emailSetup.configured && <p role="status" className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">Email verification is unavailable until the backend SMTP provider is configured. Required: {emailSetup.missing.join(', ')}. The backend also needs SMTP_SECURE set for the provider and PUBLIC_APP_URL set to the frontend’s public base URL.</p>}
@@ -84,7 +87,7 @@ export default function Signup() {
       {google ? <div className={isCoolingDown ? 'pointer-events-none opacity-50' : ''} aria-disabled={isCoolingDown}><GoogleSignInButton clientId={google.clientId} nonce={google.nonce} text="signup" onCredential={credential => void handleGoogle(credential)} onError={setError} /></div>
         : <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-center text-xs text-slate-600">Google signup is unavailable. Email verification can be used independently when SMTP is configured.</p>}
       {googleMode === 'development_test' && <p className="mt-3 text-xs text-amber-800">Google sign-in is restricted to the server’s development test list.</p>}
-      <p className="mt-5 text-xs leading-5 text-slate-500">Verified student and faculty institutional domains receive a pending inferred role. Other verified addresses go to Admin review without an assigned role. No user account or application session is created before approval.</p>
+      <p className="mt-5 text-xs leading-5 text-slate-500">Your department choice is sent with your verified email request for administrator review. Verified student and faculty institutional domains receive a pending inferred role. No user account or application session is created before approval.</p>
     </section>
   </main>;
 }

@@ -35,6 +35,7 @@ router.put('/admin/settings/google-oauth/', requireAdminSettingsChange, asyncRou
 router.get('/admin/settings/google-client-id/:provider/', asyncRoute(controller.googleClientIdSettings));
 router.put('/admin/settings/google-client-id/:provider/', requireAdminSettingsChange, asyncRoute(controller.updateGoogleClientIdSettings));
 router.delete('/admin/settings/google-client-id/:provider/', requireAdminSettingsChange, asyncRoute(controller.resetGoogleClientIdSettings));
+router.post('/admin/settings/google-credentials/:provider/verify/', integrationValidationLimiter, asyncRoute(controller.verifyGoogleCredentialsController));
 router.put('/admin/settings/recaptcha/', requireAdminSettingsChange, asyncRoute(controller.updateRecaptchaSettings));
 router.get('/admin/settings/map-picker/', asyncRoute(controller.mapPickerSettings));
 router.put('/admin/settings/map-picker/', requireAdminSettingsChange, asyncRoute(controller.updateMapPickerSettings));
@@ -50,7 +51,7 @@ router.post('/admin/announcements/', asyncRoute(controller.createAdminAnnounceme
 router.get('/announcements/', requireAuthentication, asyncRoute(controller.userAnnouncements));
 router.post('/admin/import-legacy-browser/', asyncRoute(controller.importLegacyBrowserState));
 router.post('/admin/users/', asyncRoute(controller.createUser));
-// AD003.3: email-only pending signup requests. Listed for review; approval
+// AD003.3: pending signup requests. Listed for review; approval
 // creates the User, rejection only marks the request. No User exists before approval.
 router.get('/admin/signup-requests/', asyncRoute(controller.signupRequests));
 router.post('/admin/signup-requests/:requestId/approve/', asyncRoute(controller.approveSignup));

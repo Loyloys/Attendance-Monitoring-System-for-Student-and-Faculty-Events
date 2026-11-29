@@ -84,4 +84,26 @@ describe('requestJson rate-limit errors', () => {
     expect(mockFetch.mock.calls[1][0]).toContain('/auth/csrf/');
     expect(mockFetch.mock.calls[2][0]).toContain('/events/event-1/registrations/');
   });
+
+  it('preserves a specific 503 backend error when no retry interval is provided', async () => {
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse(503, {
+        detail: 'Google rejected the configured reCAPTCHA keys (invalid-keys). Check the site key and its matching backend secret, then retry.',
+      }))
+      .mockResolvedValueOnce(jsonResponse(503, {
+        detail: 'Google rejected the configured reCAPTCHA keys (invalid-keys). Check the site key and its matching backend secret, then retry.',
+      }))
+      .mockResolvedValueOnce(jsonResponse(503, {
+        detail: 'Google rejected the configured reCAPTCHA keys (invalid-keys). Check the site key and its matching backend secret, then retry.',
+      }));
+
+    const error = await eventApi.health().catch(value => value);
+    expect(error).not.toBeInstanceOf(RateLimitError);
+    expect(error).toMatchObject({
+      name: 'ApiError',
+      status: 503,
+      message: 'Google rejected the configured reCAPTCHA keys (invalid-keys). Check the site key and its matching backend secret, then retry.',
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
 });

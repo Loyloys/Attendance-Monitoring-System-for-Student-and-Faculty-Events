@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SettingsSection from '../src/pages/admin/SettingsSection';
 
@@ -13,6 +13,7 @@ vi.mock('../src/data/eventApi', () => ({
     googleClientIdSettings: vi.fn(),
     updateGoogleClientId: vi.fn(),
     resetGoogleClientId: vi.fn(),
+    verifyGoogleCredentials: vi.fn(),
     recaptchaSettings: vi.fn(),
     updateRecaptchaSettings: vi.fn(),
     mapPickerSettings: vi.fn(),
@@ -48,6 +49,7 @@ const mockUpdateGoogleOAuthSettings = eventApi.updateGoogleOAuthSettings as Retu
 const mockGoogleClientIdSettings = eventApi.googleClientIdSettings as ReturnType<typeof vi.fn>;
 const mockUpdateGoogleClientId = eventApi.updateGoogleClientId as ReturnType<typeof vi.fn>;
 const mockResetGoogleClientId = eventApi.resetGoogleClientId as ReturnType<typeof vi.fn>;
+const mockVerifyGoogleCredentials = eventApi.verifyGoogleCredentials as ReturnType<typeof vi.fn>;
 const mockRecaptchaSettings = eventApi.recaptchaSettings as ReturnType<typeof vi.fn>;
 const mockUpdateRecaptchaSettings = eventApi.updateRecaptchaSettings as ReturnType<typeof vi.fn>;
 const mockMapPickerSettings = eventApi.mapPickerSettings as ReturnType<typeof vi.fn>;
@@ -85,6 +87,16 @@ const googleClientIds = {
   drive: '9876543210-drive.apps.googleusercontent.com',
   calendar: '2468013579-calendar.apps.googleusercontent.com',
 };
+const makeRecaptchaSettings = (enabled: boolean, siteKey = '', secretSource: 'admin' | 'env' | 'missing' = 'env') => ({
+  enabled,
+  available: true,
+  configured: Boolean(siteKey),
+  overridden: Boolean(siteKey),
+  secretConfigured: secretSource !== 'missing',
+  secretSource,
+  siteKey,
+});
+let currentRecaptchaSettings = makeRecaptchaSettings(false, 'test-site-key');
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -135,15 +147,40 @@ beforeEach(() => {
   mockUpdateGoogleOAuthSettings.mockResolvedValue({ enabled: false, available: true });
   mockGoogleClientIdSettings.mockImplementation(async (provider: keyof typeof googleClientIds) => ({
     provider, clientId: googleClientIds[provider], available: true, source: 'environment', overridden: false,
+    ...(provider === 'signin' ? {} : { secretConfigured: true, secretSource: 'env' as const }),
   }));
-  mockUpdateGoogleClientId.mockImplementation(async (provider: keyof typeof googleClientIds, clientId: string) => ({
-    provider, clientId, available: true, source: 'admin', overridden: true,
+  mockUpdateGoogleClientId.mockImplementation(async (
+    provider: keyof typeof googleClientIds,
+    clientId?: string,
+    secretKey?: string,
+  ) => ({
+    provider,
+    clientId: clientId ?? googleClientIds[provider],
+    available: true,
+    source: clientId ? 'admin' : 'environment',
+    overridden: Boolean(clientId),
+    ...(provider === 'signin' ? {} : {
+      secretConfigured: secretKey === '' ? true : true,
+      secretSource: secretKey === undefined ? 'env' : secretKey ? 'admin' : 'env',
+    }),
   }));
   mockResetGoogleClientId.mockImplementation(async (provider: keyof typeof googleClientIds) => ({
     provider, clientId: googleClientIds[provider], available: true, source: 'environment', overridden: false,
+    ...(provider === 'signin' ? {} : { secretConfigured: true, secretSource: 'env' as const }),
   }));
-  mockRecaptchaSettings.mockResolvedValue({ enabled: false, available: true, configured: true });
-  mockUpdateRecaptchaSettings.mockResolvedValue({ enabled: false, available: true });
+  mockVerifyGoogleCredentials.mockResolvedValue({
+    outcome: 'accepted',
+    message: 'Google accepted the client ID and secret. Google checks the redirect URI only when reconnecting.',
+  });
+  currentRecaptchaSettings = makeRecaptchaSettings(false, 'test-site-key');
+  mockRecaptchaSettings.mockImplementation(async () => currentRecaptchaSettings);
+  mockUpdateRecaptchaSettings.mockImplementation(async (enabled: boolean, siteKey = '', secretKey?: string) => {
+    const secretSource = secretKey === undefined
+      ? currentRecaptchaSettings.secretSource
+      : secretKey ? 'admin' : 'env';
+    currentRecaptchaSettings = makeRecaptchaSettings(enabled, siteKey, secretSource);
+    return { enabled, available: true };
+  });
   mockMapPickerSettings.mockResolvedValue({ enabled: false, available: true, tileProviderKeyConfigured: false });
   mockUpdateMapPickerSettings.mockImplementation(async (enabled: boolean, tileProviderApiKey?: string) => ({
     enabled,
@@ -239,7 +276,7 @@ describe('SettingsSection', () => {
   });
 
   it('loads and displays all settings including Google Calendar', async () => {
-    mockRecaptchaSettings.mockResolvedValue({ enabled: true, available: true, configured: true });
+    mockRecaptchaSettings.mockResolvedValue(makeRecaptchaSettings(true, 'test-site-key'));
     mockMapPickerSettings.mockResolvedValue({ enabled: true, available: true });
 
     await renderSettings();
@@ -389,12 +426,85 @@ describe('SettingsSection', () => {
     expect(mockUpdateGoogleCalendarSettings).not.toHaveBeenCalled();
   });
 
-  it('shows a clear authorization error after Google redirects back from a failed Drive connection', async () => {
-    window.history.replaceState({}, '', '/admin/settings?googleDrive=error');
+  it.each([
+    {
+      reason: 'access_denied',
+      expected: 'The Google account declined access, or it is not allowed on the consent screen.',
+    },
+    {
+      reason: 'client_configuration',
+      expected: 'Google rejected the Drive client ID and secret.',
+    },
+    {
+      reason: 'redirect_uri_mismatch',
+      expected: 'Register the exact /api/auth/google/drive/callback/ URL (including the trailing slash)',
+    },
+    {
+      reason: 'server_configuration',
+      expected: 'A required server setting, such as the Drive secret, redirect URI, or encryption key, is missing.',
+    },
+    {
+      reason: 'storage_error',
+      expected: 'The saved Drive secret could not be decrypted.',
+    },
+    {
+      reason: 'network',
+      expected: 'This server could not reach Google during Drive authorization.',
+    },
+    {
+      reason: 'session_expired',
+      expected: 'Start the Drive reconnect again in this same browser.',
+    },
+    {
+      reason: 'authorization_code',
+      expected: 'Google could not exchange the authorization code.',
+    },
+    {
+      reason: 'refresh_token_missing',
+      expected: 'Google did not return a Drive refresh token.',
+    },
+    {
+      reason: 'admin_session',
+      expected: 'Your Admin session ended during Drive authorization.',
+    },
+    {
+      reason: 'provider_rejected',
+      expected: 'Check the consent screen, the drive.file scope, and that the Google Drive API is enabled',
+    },
+    {
+      reason: 'unknown',
+      expected: 'Google Drive reconnect failed for an unclassified reason.',
+    },
+    {
+      reason: 'not_a_known_category',
+      expected: 'Google Drive reconnect failed for an unclassified reason.',
+    },
+    {
+      reason: 'invalid_client client_secret=must-not-render',
+      expected: 'Google Drive reconnect failed for an unclassified reason.',
+    },
+  ])('shows a safe Drive authorization reason ($reason) and removes callback parameters', async ({ reason, expected }) => {
+    window.history.replaceState(
+      {},
+      '',
+      `/admin/settings?googleDrive=error&googleDriveReason=${encodeURIComponent(reason)}`,
+    );
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(screen.getByRole('alert')).toHaveTextContent('Google Drive authorization could not be completed');
+    expect(screen.getByRole('alert')).toHaveTextContent(expected);
+    expect(screen.getByRole('alert')).not.toHaveTextContent(/client_secret=must-not-render/);
     expect(screen.queryByRole('status', { name: /Google Drive authorization could not be completed/ })).not.toBeInTheDocument();
+    expect(window.location.search).toBe('');
+  });
+
+  it.each([
+    ['server_configuration', 'A required server setting, such as the Calendar secret'],
+    ['storage_error', 'The saved Calendar secret could not be decrypted'],
+    ['network', 'This server could not reach Google during Calendar authorization'],
+  ])('shows the Calendar %s authorization guidance', async (reason, expected) => {
+    window.history.replaceState({}, '', `/admin/settings?googleCalendar=error&googleCalendarReason=${reason}`);
+    await renderSettings();
+    expect(screen.getByText(new RegExp(expected))).toBeInTheDocument();
     expect(window.location.search).toBe('');
   });
 
@@ -538,14 +648,16 @@ describe('SettingsSection', () => {
       const input = screen.getByLabelText(`${label} client ID`);
       expect(input).toHaveAttribute('type', 'password');
       fireEvent.change(input, { target: { value: overrides[provider] } });
-      fireEvent.click(screen.getByRole('button', { name: `Save ${label} client ID` }));
+      fireEvent.click(screen.getByRole('button', {
+        name: provider === 'signin' ? `Save ${label} client ID` : `Save ${label} credentials`,
+      }));
       await approveSettingsChange();
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
       expect(mockUpdateGoogleClientId).toHaveBeenLastCalledWith(provider, overrides[provider]);
       expect(screen.queryByText(overrides[provider])).not.toBeInTheDocument();
     }
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reset Google Drive client ID to default' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Google Drive Client ID to .env default' }));
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(mockResetGoogleClientId).toHaveBeenCalledOnce();
@@ -558,6 +670,140 @@ describe('SettingsSection', () => {
     expect(screen.getByText(/CUSTOM_GOOGLE_CLIENT_ID/)).toBeInTheDocument();
     expect(screen.getByText(/GOOGLE_DRIVE_CLIENT_ID/)).toBeInTheDocument();
     expect(screen.getByText(/GOOGLE_CALENDAR_CLIENT_ID/)).toBeInTheDocument();
+  });
+
+  it('saves write-only Drive and Calendar secrets only when entered and supports removing them', async () => {
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    for (const provider of ['drive', 'calendar'] as const) {
+      const label = provider === 'drive' ? 'Google Drive' : 'Google Calendar';
+      const secretInput = screen.getByLabelText(new RegExp(`${label} client secret`));
+      expect(secretInput).toHaveAttribute('type', 'password');
+      expect(secretInput).toHaveAttribute('autocomplete', 'new-password');
+      expect(secretInput).toHaveValue('');
+      expect(within(secretInput.closest('label') as HTMLLabelElement).getByText('From .env')).toBeInTheDocument();
+      fireEvent.change(secretInput, { target: { value: `${provider}-admin-secret` } });
+      fireEvent.click(screen.getByRole('button', { name: `Save ${label} credentials` }));
+      await approveSettingsChange();
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+      expect(mockUpdateGoogleClientId).toHaveBeenLastCalledWith(
+        provider,
+        undefined,
+        `${provider}-admin-secret`,
+      );
+      expect(mockVerifyGoogleCredentials).toHaveBeenLastCalledWith(provider);
+      expect(secretInput).toHaveValue('');
+      expect(within(secretInput.closest('label') as HTMLLabelElement).getByText('Saved in Admin Settings')).toBeInTheDocument();
+      expect(screen.queryByText(`${provider}-admin-secret`)).not.toBeInTheDocument();
+    }
+
+    for (const provider of ['drive', 'calendar'] as const) {
+      const buttons = screen.getAllByRole('button', { name: 'Remove saved secret' });
+      fireEvent.click(buttons[provider === 'drive' ? 1 : 0]);
+      await approveSettingsChange();
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(mockUpdateGoogleClientId).toHaveBeenLastCalledWith(provider, undefined, '');
+      const label = provider === 'drive' ? 'Google Drive' : 'Google Calendar';
+      expect(within(screen.getByLabelText(new RegExp(`${label} client secret`)).closest('label') as HTMLLabelElement)
+        .getByText('From .env')).toBeInTheDocument();
+      expect(mockVerifyGoogleCredentials).toHaveBeenCalledWith(provider);
+    }
+  });
+
+  it('saves a changed Drive ID and secret together, then guides reconnect after Google accepts them', async () => {
+    mockGoogleDriveSettings.mockResolvedValue({
+      configured: true,
+      connected: true,
+      reconnectRequired: true,
+      enabled: true,
+      settingAvailable: true,
+      missing: [],
+    });
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    const newClientId = '1111111111-new-drive.apps.googleusercontent.com';
+    fireEvent.change(screen.getByLabelText('Google Drive client ID'), { target: { value: newClientId } });
+    fireEvent.change(screen.getByLabelText(/Google Drive client secret/), { target: { value: 'matching-drive-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Google Drive credentials' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(mockSendAdminSettingsEmailCode).toHaveBeenCalledTimes(1);
+    expect(mockUpdateGoogleClientId).toHaveBeenCalledWith('drive', newClientId, 'matching-drive-secret');
+    expect(mockVerifyGoogleCredentials).toHaveBeenCalledWith('drive');
+    expect(screen.getByText(
+      'Google accepted the new credentials. The existing authorization belongs to the previous client, so click Reconnect to authorize again.',
+    )).toBeInTheDocument();
+    expect(screen.getByLabelText(/Google Drive client secret/)).toHaveValue('');
+    expect(within(screen.getByLabelText(/Google Drive client secret/).closest('label') as HTMLLabelElement)
+      .getByText('Saved in Admin Settings')).toBeInTheDocument();
+  });
+
+  it('saves only a changed Client ID with a mismatch warning and supports a manual credential check', async () => {
+    mockVerifyGoogleCredentials.mockResolvedValueOnce({
+      outcome: 'rejected',
+      message: 'Google rejected this client ID and secret: they do not belong to the same OAuth client.',
+    });
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    const newClientId = '2222222222-new-drive.apps.googleusercontent.com';
+    fireEvent.change(screen.getByLabelText('Google Drive client ID'), { target: { value: newClientId } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Google Drive credentials' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(mockUpdateGoogleClientId).toHaveBeenCalledWith('drive', newClientId);
+    expect(screen.getByText(/Only the Client ID was changed/)).toBeInTheDocument();
+    expect(screen.getByText(
+      'Google rejected this client ID and secret: they do not belong to the same OAuth client.',
+    )).toBeInTheDocument();
+
+    mockVerifyGoogleCredentials.mockResolvedValueOnce({
+      outcome: 'rejected',
+      message: 'Google rejected this client ID and secret: they do not belong to the same OAuth client.',
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Check client ID and secret with Google' })[1]);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockVerifyGoogleCredentials).toHaveBeenLastCalledWith('drive');
+    expect(screen.getAllByText(
+      'Google rejected this client ID and secret: they do not belong to the same OAuth client.',
+    ).length).toBeGreaterThan(0);
+  });
+
+  it('shows the effective missing-secret state and exposes an encryption-key save error', async () => {
+    mockGoogleClientIdSettings.mockImplementation(async (provider: keyof typeof googleClientIds) => ({
+      provider,
+      clientId: googleClientIds[provider],
+      available: true,
+      source: 'environment',
+      overridden: false,
+      ...(provider === 'signin' ? {} : {
+        secretConfigured: provider === 'calendar',
+        secretSource: provider === 'calendar' ? 'admin' : 'missing',
+      }),
+    }));
+    mockUpdateGoogleClientId.mockRejectedValueOnce(
+      new Error('EVENT_QR_ENCRYPTION_KEY must be configured before a Google OAuth client secret can be saved.'),
+    );
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(within(screen.getByLabelText(/Google Drive client secret/).closest('label') as HTMLLabelElement)
+      .getByText('Not configured')).toBeInTheDocument();
+    expect(within(screen.getByLabelText(/Google Calendar client secret/).closest('label') as HTMLLabelElement)
+      .getByText('Saved in Admin Settings')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Google Drive client secret/), { target: { value: 'new-drive-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Google Drive credentials' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(screen.getByRole('alert')).toHaveTextContent('EVENT_QR_ENCRYPTION_KEY');
+    expect(mockVerifyGoogleCredentials).not.toHaveBeenCalled();
   });
 
   it('keeps a Client ID editable after its initial settings request fails', async () => {
@@ -648,7 +894,7 @@ describe('SettingsSection', () => {
   });
 
   it('saves reCAPTCHA enabled state', async () => {
-    mockRecaptchaSettings.mockResolvedValue({ enabled: false, available: true });
+    mockRecaptchaSettings.mockResolvedValue(makeRecaptchaSettings(false, 'test-site-key'));
     mockUpdateRecaptchaSettings.mockResolvedValue({ enabled: true, available: true });
 
     await renderSettings();
@@ -667,21 +913,75 @@ describe('SettingsSection', () => {
       await new Promise(resolve => setTimeout(resolve, 0));
     });
 
-    expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(true, import.meta.env.VITE_RECAPTCHA_SITE_KEY ?? '');
+    expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(true, 'test-site-key');
     expect(recaptchaCheckbox).toBeChecked();
   });
 
   it('saves the reCAPTCHA site key', async () => {
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(screen.getByText(/Secret presence does not prove the pair is valid/)).toBeInTheDocument();
+    expect(screen.getAllByText('Configured (.env)')).toHaveLength(1);
     const siteKeyInput = screen.getByLabelText('reCAPTCHA site key');
     fireEvent.change(siteKeyInput, { target: { value: 'test-public-site-key' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save site key' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(false, 'test-public-site-key');
     expect(screen.getByText(/reCAPTCHA site key saved/)).toBeInTheDocument();
     expect(mockValidateIntegration).toHaveBeenCalledWith('recaptcha');
+  });
+
+  it('keeps the Admin secret write-only and sends it only when entered', async () => {
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const secretInput = screen.getByLabelText('reCAPTCHA secret key');
+    expect(secretInput).toHaveAttribute('type', 'password');
+    expect(secretInput).toHaveAttribute('autocomplete', 'new-password');
+    expect(secretInput).toHaveValue('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(false, 'test-site-key');
+
+    fireEvent.change(secretInput, { target: { value: 'new-admin-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockUpdateRecaptchaSettings).toHaveBeenLastCalledWith(false, 'test-site-key', 'new-admin-secret');
+    expect(secretInput).toHaveValue('');
+    expect(screen.getByText('Configured (admin)')).toBeInTheDocument();
+    expect(screen.queryByText('new-admin-secret')).not.toBeInTheDocument();
+  });
+
+  it('removes the saved Admin secret and falls back to the environment badge', async () => {
+    currentRecaptchaSettings = makeRecaptchaSettings(false, 'test-site-key', 'admin');
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(screen.getByText('Configured (admin)')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove saved secret' }));
+    await approveSettingsChange();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(mockUpdateRecaptchaSettings).toHaveBeenLastCalledWith(false, 'test-site-key', '');
+    expect(screen.getAllByText('Configured (.env)')).toHaveLength(1);
+  });
+
+  it('warns when changing the site key without any configured secret', async () => {
+    currentRecaptchaSettings = makeRecaptchaSettings(false, 'test-site-key', 'missing');
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    fireEvent.change(screen.getByLabelText('reCAPTCHA site key'), { target: { value: 'new-site-key' } });
+    expect(screen.getByText(/Changing the site key without its matching secret may cause login verification to fail/)).toBeInTheDocument();
+  });
+
+  it('validates the current site-key draft without claiming that the secret pair is verified', async () => {
+    await renderSettings();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate site key' }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(mockValidateIntegrationDraft).toHaveBeenCalledWith('recaptcha', { siteKey: 'test-site-key' });
   });
 
   it('keeps an invalid reCAPTCHA key available for correction and reports the provider result', async () => {
@@ -699,7 +999,7 @@ describe('SettingsSection', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     const input = screen.getByLabelText('reCAPTCHA site key');
     fireEvent.change(input, { target: { value: 'changed-public-site-key' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save site key' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 
@@ -708,18 +1008,19 @@ describe('SettingsSection', () => {
     expect(notice).toHaveClass('bg-amber-50');
   });
 
-  it('resets reCAPTCHA to disabled and environment key defaults', async () => {
+  it('resets the Admin override to the frontend default without disabling reCAPTCHA', async () => {
+    currentRecaptchaSettings = makeRecaptchaSettings(true, 'test-site-key');
     await renderSettings();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(screen.getByLabelText('reCAPTCHA site key')).toHaveAttribute('type', 'password');
-    fireEvent.click(screen.getByRole('button', { name: 'Reset reCAPTCHA to default' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to default' }));
     await approveSettingsChange();
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(false, '');
+    expect(mockUpdateRecaptchaSettings).toHaveBeenCalledWith(true, '');
     expect(mockValidateIntegration).toHaveBeenCalledWith('recaptcha');
-    expect(screen.getByLabelText('Enable reCAPTCHA on login')).not.toBeChecked();
+    expect(screen.getByLabelText('Enable reCAPTCHA on login')).toBeChecked();
     expect(screen.getByLabelText('reCAPTCHA site key')).toHaveValue(import.meta.env.VITE_RECAPTCHA_SITE_KEY || '');
-    expect(screen.getByText(/reCAPTCHA was reset to defaults/)).toBeInTheDocument();
+    expect(screen.getByText(/Admin site-key override was removed/)).toBeInTheDocument();
   });
 
   it('disables reCAPTCHA checkbox when backend keys missing', async () => {

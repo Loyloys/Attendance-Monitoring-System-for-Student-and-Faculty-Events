@@ -6,6 +6,7 @@ import {
   type IntegrationDraftProvider,
   type IntegrationDraftValidationResult,
   type GoogleClientIdProvider,
+  type GoogleCredentialVerificationResult,
   type IntegrationProvider,
   type IntegrationStatus,
 } from '../../data/eventApi';
@@ -39,12 +40,29 @@ const calendarAuthorizationFailureMessages: Record<string, string> = {
   access_denied: 'Google authorization was declined or cancelled. Restart reconnect and approve Calendar access.',
   redirect_uri_mismatch: 'Google rejected the callback URL. Register the exact backend /api/auth/google/calendar/callback/ URL on this OAuth client.',
   client_configuration: 'Google rejected the OAuth client credentials. Confirm the saved Calendar client ID and GOOGLE_CALENDAR_CLIENT_SECRET belong to the same OAuth client.',
+  server_configuration: 'A required server setting, such as the Calendar secret, redirect URI, or encryption key, is missing. Check the backend configuration.',
+  storage_error: 'The saved Calendar secret could not be decrypted. EVENT_QR_ENCRYPTION_KEY may have changed; re-save the secret in Admin Settings.',
+  network: 'This server could not reach Google during Calendar authorization. Check connectivity and retry.',
   session_expired: 'The OAuth session was not found. Start reconnect again in this same browser.',
   authorization_code: 'Google could not exchange the authorization code. Retry; if it persists, check the callback URL and OAuth client configuration.',
   refresh_token_missing: 'Google did not return a refresh token. Revoke this app’s access in your Google Account, then reconnect and grant consent.',
   admin_session: 'Your Admin session ended during authorization. Sign in again, then start reconnect.',
   provider_rejected: 'Google did not complete authorization. Check the consent-screen setup and Calendar API configuration.',
   unknown: 'Reconnect failed. Check the backend log for the safe OAuth failure category.',
+};
+const driveAuthorizationFailureMessages: Record<string, string> = {
+  access_denied: 'The Google account declined access, or it is not allowed on the consent screen. Add it as a Test user if the app is in Testing mode, then reconnect.',
+  redirect_uri_mismatch: 'Google rejected the callback URL. Register the exact /api/auth/google/drive/callback/ URL (including the trailing slash) on this OAuth client.',
+  client_configuration: 'Google rejected the Drive client ID and secret. Save the secret that belongs to this client ID in Admin Settings, or configure the matching GOOGLE_DRIVE_CLIENT_SECRET.',
+  server_configuration: 'A required server setting, such as the Drive secret, redirect URI, or encryption key, is missing. Check the backend configuration.',
+  storage_error: 'The saved Drive secret could not be decrypted. EVENT_QR_ENCRYPTION_KEY may have changed; re-save the secret in Admin Settings.',
+  network: 'This server could not reach Google during Drive authorization. Check connectivity and retry.',
+  session_expired: 'The OAuth session was not found. Start the Drive reconnect again in this same browser.',
+  authorization_code: 'Google could not exchange the authorization code. Retry; if it persists, check the callback URL and Drive client configuration.',
+  refresh_token_missing: 'Google did not return a Drive refresh token. Revoke this app’s access in your Google Account, then reconnect and grant Drive access.',
+  admin_session: 'Your Admin session ended during Drive authorization. Sign in again, then start reconnect.',
+  provider_rejected: 'Google did not complete authorization. Check the consent screen, the drive.file scope, and that the Google Drive API is enabled in the project that owns this client.',
+  unknown: 'Google Drive reconnect failed for an unclassified reason. Retry; if it persists, ask an administrator to check the backend log.',
 };
 function draftValidationKey(provider: IntegrationDraftProvider, draft: IntegrationDraftConfiguration) {
   return `${provider}:${JSON.stringify(draft)}`;
@@ -63,18 +81,38 @@ function googleClientIdRequestError(error: unknown, fallback: string) {
     : message;
 }
 
+function googleCredentialVerificationNotice(
+  result: GoogleCredentialVerificationResult,
+  reconnectRequired: boolean,
+) {
+  if (result.outcome === 'accepted' && reconnectRequired) {
+    return 'Google accepted the new credentials. The existing authorization belongs to the previous client, so click Reconnect to authorize again.';
+  }
+  if (result.outcome === 'not_configured' && result.missing?.length) {
+    return `${result.message} Missing: ${result.missing.join(', ')}.`;
+  }
+  return result.message;
+}
+
 function GoogleClientIdField({
   provider,
   value,
   source,
+  secretSource,
+  secretDraft,
+  credentialCheckMessage,
+  verifyingCredentials,
   loading,
   saving,
   error,
   notice,
   onChange,
+  onSecretChange,
   onSave,
   onValidate,
   onReset,
+  onRemoveSecret,
+  onVerifyCredentials,
   onRetry,
   validation,
   validating,
@@ -82,14 +120,21 @@ function GoogleClientIdField({
   provider: GoogleClientIdProvider;
   value: string;
   source: 'environment' | 'admin' | null;
+  secretSource?: 'admin' | 'env' | 'missing';
+  secretDraft?: string;
+  credentialCheckMessage?: string;
+  verifyingCredentials?: boolean;
   loading: boolean;
   saving: boolean;
   error: string;
   notice: string;
   onChange: (value: string) => void;
+  onSecretChange?: (value: string) => void;
   onSave: () => void;
   onValidate: () => void;
   onReset: () => void;
+  onRemoveSecret?: () => void;
+  onVerifyCredentials?: () => void;
   onRetry: () => void;
   validation?: IntegrationDraftValidationResult;
   validating: boolean;
@@ -99,18 +144,42 @@ function GoogleClientIdField({
   return (
     <div className="mt-5 border-t border-[#E2E3DF] pt-4">
       {loading ? <p role="status" className="text-sm text-[#64748B]">Loading {label} Client ID…</p> : <>
-        <label className="block text-sm font-semibold text-[#334155]" htmlFor={inputId}>{label} client ID</label>
+        <div className={provider === 'signin' ? '' : 'grid gap-3 md:grid-cols-2'}>
+          <label className="block text-sm font-semibold text-[#334155]" htmlFor={inputId}>
+            {label} client ID
+            <input
+              id={inputId}
+              className="mt-2 block w-full min-w-0 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm font-normal text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
+              type="password"
+              value={value}
+              onChange={event => onChange(event.target.value)}
+              autoComplete="new-password"
+              spellCheck={false}
+              disabled={saving}
+            />
+          </label>
+          {provider !== 'signin' && <label className="block text-sm font-semibold text-[#334155]" htmlFor={`google-${provider}-client-secret`}>
+            <span className="flex items-center justify-between gap-2">
+              <span>{label} client secret</span>
+              <span className="rounded-full border border-[#CBD5E1] bg-slate-50 px-2 py-1 text-[10px] font-bold text-[#475569]">
+                {secretSource === 'admin'
+                  ? 'Saved in Admin Settings'
+                  : secretSource === 'env' ? 'From .env' : 'Not configured'}
+              </span>
+            </span>
+            <input
+              id={`google-${provider}-client-secret`}
+              className="mt-2 block w-full min-w-0 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm font-normal text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
+              type="password"
+              value={secretDraft || ''}
+              onChange={event => onSecretChange?.(event.target.value)}
+              autoComplete="new-password"
+              spellCheck={false}
+              disabled={saving}
+            />
+          </label>}
+        </div>
         <div className="mt-2 flex flex-wrap gap-2">
-          <input
-            id={inputId}
-            className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
-            type="password"
-            value={value}
-            onChange={event => onChange(event.target.value)}
-            autoComplete="new-password"
-            spellCheck={false}
-            disabled={saving}
-          />
           <button
             type="button"
             className="rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:opacity-50"
@@ -125,13 +194,21 @@ function GoogleClientIdField({
             onClick={onSave}
             disabled={saving}
           >
-            Save {label} client ID
+            {provider === 'signin' ? `Save ${label} client ID` : `Save ${label} credentials`}
           </button>
+          {provider !== 'signin' && <button
+            type="button"
+            className="rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:opacity-50"
+            onClick={onVerifyCredentials}
+            disabled={saving || verifyingCredentials}
+          >
+            {verifyingCredentials ? 'Checking with Google…' : 'Check client ID and secret with Google'}
+          </button>}
         </div>
         <p className="mt-2 text-xs leading-5 text-[#64748B]">
           {source === 'admin' ? 'Using a saved Admin override.' : 'Default comes from this provider’s backend environment variable.'}
-          {' '}The field is masked. Client secrets remain backend-only; reset affects only this integration.
-          {provider !== 'signin' && ' A changed ID must be paired with this provider’s backend secret and may require reconnection.'}
+          {' '}The field is masked; reset affects only this integration.
+          {provider !== 'signin' && ' The client secret is write-only and stored encrypted. Configure EVENT_QR_ENCRYPTION_KEY on the backend before saving. A changed ID must be paired with its matching secret and may require reconnection.'}
         </p>
         {validation && <p
           role="status"
@@ -145,11 +222,20 @@ function GoogleClientIdField({
           onClick={onReset}
           disabled={saving}
         >
-          Reset {label} client ID to default
+          Reset {label} Client ID to .env default
         </button>
+        {provider !== 'signin' && secretSource === 'admin' && <button
+          type="button"
+          className="ml-2 mt-3 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#315A8A] focus:ring-offset-2 disabled:opacity-50"
+          onClick={onRemoveSecret}
+          disabled={saving}
+        >
+          Remove saved secret
+        </button>}
       </>}
       {error && <p role="alert" className="mt-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{error} <button className="ml-2 font-bold underline" onClick={onRetry}>Retry</button></p>}
       {notice && <p role="status" className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</p>}
+      {credentialCheckMessage && <p role="status" className="mt-3 rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-800">{credentialCheckMessage}</p>}
     </div>
   );
 }
@@ -191,10 +277,25 @@ export default function SettingsSection() {
     drive: '',
     calendar: '',
   });
+  const [googleClientIdOriginals, setGoogleClientIdOriginals] = useState<Record<GoogleClientIdProvider, string>>({
+    signin: '',
+    drive: '',
+    calendar: '',
+  });
   const [googleClientIdSources, setGoogleClientIdSources] = useState<Record<GoogleClientIdProvider, 'environment' | 'admin' | null>>({
     signin: null,
     drive: null,
     calendar: null,
+  });
+  const [googleClientSecretSources, setGoogleClientSecretSources] = useState<Record<GoogleClientIdProvider, 'admin' | 'env' | 'missing'>>({
+    signin: 'missing',
+    drive: 'missing',
+    calendar: 'missing',
+  });
+  const [googleClientSecretDrafts, setGoogleClientSecretDrafts] = useState<Record<GoogleClientIdProvider, string>>({
+    signin: '',
+    drive: '',
+    calendar: '',
   });
   const [googleClientIdLoading, setGoogleClientIdLoading] = useState<Record<GoogleClientIdProvider, boolean>>({
     signin: true,
@@ -212,9 +313,18 @@ export default function SettingsSection() {
     drive: '',
     calendar: '',
   });
+  const [googleCredentialCheckMessages, setGoogleCredentialCheckMessages] = useState<Record<'drive' | 'calendar', string>>({
+    drive: '',
+    calendar: '',
+  });
+  const [googleCredentialCheckInProgress, setGoogleCredentialCheckInProgress] = useState<'drive' | 'calendar' | null>(null);
   const [recaptchaEnabled, setRecaptchaEnabled] = useState(false);
   const [recaptchaSiteKey, setRecaptchaSiteKey] = useState('');
-  const [recaptchaConfigured, setRecaptchaConfigured] = useState(false);
+  const [recaptchaLoadedSiteKey, setRecaptchaLoadedSiteKey] = useState('');
+  const [recaptchaSecretDraft, setRecaptchaSecretDraft] = useState('');
+  const [recaptchaSecretConfigured, setRecaptchaSecretConfigured] = useState(false);
+  const [recaptchaSecretSource, setRecaptchaSecretSource] = useState<'admin' | 'env' | 'missing'>('missing');
+  const recaptchaConfigured = Boolean(recaptchaSiteKey.trim()) && recaptchaSecretConfigured;
   const [mapPickerEnabled, setMapPickerEnabled] = useState(false);
   const [tileProviderApiKey, setTileProviderApiKey] = useState('');
   const [tileProviderKeyConfigured, setTileProviderKeyConfigured] = useState(false);
@@ -613,8 +723,10 @@ export default function SettingsSection() {
       setDriveEnabled(status.enabled);
       setDriveSettingAvailable(status.settingAvailable);
       setDriveMissing(status.missing);
+      return status;
     } catch (caught) {
       setDriveError(caught instanceof Error ? caught.message : 'Google Drive settings could not be loaded.');
+      return null;
     } finally {
       setDriveLoading(false);
     }
@@ -632,8 +744,10 @@ export default function SettingsSection() {
       setCalendarEnabled(status.enabled);
       setCalendarSettingAvailable(status.settingAvailable);
       setCalendarMissing(status.missing ?? []);
+      return status;
     } catch (caught) {
       setCalendarError(caught instanceof Error ? caught.message : 'Google Calendar status could not be loaded.');
+      return null;
     } finally {
       setCalendarLoading(false);
     }
@@ -663,7 +777,20 @@ export default function SettingsSection() {
       const status = await eventApi.googleClientIdSettings(provider);
       if (!status.available) throw new Error('The saved Client ID setting is unavailable.');
       setGoogleClientIds(previous => ({ ...previous, [provider]: status.clientId }));
+      setGoogleClientIdOriginals(previous => ({ ...previous, [provider]: status.clientId }));
       setGoogleClientIdSources(previous => ({ ...previous, [provider]: status.source }));
+      if (provider !== 'signin') {
+        setGoogleClientSecretSources(previous => ({
+          ...previous,
+          [provider]: status.secretSource ?? (status.secretConfigured ? 'env' : 'missing'),
+        }));
+        setGoogleClientIdNotices(previous => ({
+          ...previous,
+          [provider]: status.secretStorageError
+            ? 'The saved secret could not be decrypted. The effective source is shown above; confirm EVENT_QR_ENCRYPTION_KEY and re-save the secret if needed.'
+            : '',
+        }));
+      }
     } catch (caught) {
       setGoogleClientIdErrors(previous => ({
         ...previous,
@@ -678,6 +805,33 @@ export default function SettingsSection() {
     await Promise.all(googleClientIdProviders.map(provider => loadGoogleClientId(provider)));
   }, [loadGoogleClientId]);
 
+  const checkGoogleCredentials = useCallback(async (
+    provider: 'drive' | 'calendar',
+    reconnectRequiredOverride?: boolean,
+  ) => {
+    setGoogleCredentialCheckInProgress(provider);
+    setGoogleClientIdErrors(previous => ({ ...previous, [provider]: '' }));
+    setGoogleCredentialCheckMessages(previous => ({ ...previous, [provider]: '' }));
+    try {
+      const result = await eventApi.verifyGoogleCredentials(provider);
+      const reconnectRequired = reconnectRequiredOverride
+        ?? (provider === 'drive' ? driveReconnectRequired : calendarReconnectRequired);
+      setGoogleCredentialCheckMessages(previous => ({
+        ...previous,
+        [provider]: googleCredentialVerificationNotice(result, reconnectRequired),
+      }));
+      return result;
+    } catch (caught) {
+      setGoogleClientIdErrors(previous => ({
+        ...previous,
+        [provider]: googleClientIdRequestError(caught, `Google ${provider} credentials could not be verified.`),
+      }));
+      return null;
+    } finally {
+      setGoogleCredentialCheckInProgress(null);
+    }
+  }, [driveReconnectRequired, calendarReconnectRequired]);
+
   const loadRecaptcha = useCallback(async () => {
     setRecaptchaLoading(true);
     setRecaptchaError('');
@@ -685,9 +839,13 @@ export default function SettingsSection() {
       const status = await eventApi.recaptchaSettings();
       if (!status.available) throw new Error('The persistent setting is unavailable. reCAPTCHA remains disabled.');
       setRecaptchaEnabled(status.enabled);
-      const siteKey = status.siteKey?.trim() || import.meta.env.VITE_RECAPTCHA_SITE_KEY || '';
-      setRecaptchaSiteKey(siteKey);
-      setRecaptchaConfigured(status.configured && Boolean(siteKey));
+      const activeSiteKey = status.siteKey?.trim()
+        || import.meta.env.VITE_RECAPTCHA_SITE_KEY
+        || '';
+      setRecaptchaSiteKey(activeSiteKey);
+      setRecaptchaLoadedSiteKey(activeSiteKey);
+      setRecaptchaSecretConfigured(status.secretConfigured ?? status.configured);
+      setRecaptchaSecretSource(status.secretSource ?? ((status.secretConfigured ?? status.configured) ? 'env' : 'missing'));
     } catch (caught) {
       setRecaptchaError(caught instanceof Error ? caught.message : 'Settings could not be loaded.');
     } finally {
@@ -741,9 +899,10 @@ export default function SettingsSection() {
     const result = params.get('googleCalendar');
     if (!result) return;
     const reason = params.get('googleCalendarReason') || 'unknown';
+    const safeReason = Object.hasOwn(calendarAuthorizationFailureMessages, reason) ? reason : 'unknown';
     setCalendarNotice(result === 'connected'
       ? 'Google Calendar connected successfully. New and edited events will sync to the configured institutional calendar.'
-      : calendarAuthorizationFailureMessages[reason] || calendarAuthorizationFailureMessages.unknown);
+      : calendarAuthorizationFailureMessages[safeReason]);
     const cleanUrl = new URL(window.location.href);
     cleanUrl.searchParams.delete('googleCalendar');
     cleanUrl.searchParams.delete('googleCalendarReason');
@@ -753,18 +912,31 @@ export default function SettingsSection() {
 
   useEffect(() => {
     if (!settingsUnlocked) return;
-    const result = new URLSearchParams(window.location.search).get('googleDrive');
-    if (!result) return;
+    const params = new URLSearchParams(window.location.search);
+    const result = params.get('googleDrive');
+    if (!result) {
+      if (params.has('googleDriveReason')) {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('googleDriveReason');
+        window.history.replaceState({}, '', cleanUrl);
+      }
+      return;
+    }
+    const requestedReason = params.get('googleDriveReason') || '';
+    const reason = Object.hasOwn(driveAuthorizationFailureMessages, requestedReason)
+      ? requestedReason
+      : 'unknown';
     void loadGoogleDrive();
     if (result === 'connected') {
       setDriveError('');
       setDriveNotice('Google Drive connected. Attendance PDFs can now be saved privately to this Admin’s Drive.');
     } else {
       setDriveNotice('');
-      setDriveError('Google Drive authorization could not be completed. Check the Google Cloud Drive API and consent-screen setup, then reconnect.');
+      setDriveError(driveAuthorizationFailureMessages[reason]);
     }
     const cleanUrl = new URL(window.location.href);
     cleanUrl.searchParams.delete('googleDrive');
+    cleanUrl.searchParams.delete('googleDriveReason');
     window.history.replaceState({}, '', cleanUrl);
   }, [settingsUnlocked, loadGoogleDrive]);
 
@@ -793,7 +965,7 @@ export default function SettingsSection() {
     }
   };
 
-  const saveGoogleClientId = async (provider: GoogleClientIdProvider, reset = false) => {
+  const saveGoogleClientId = async (provider: GoogleClientIdProvider, reset = false, removeSecret = false) => {
     setGoogleClientIdSaving(provider);
     setGoogleClientIdErrors(previous => ({ ...previous, [provider]: '' }));
     setGoogleClientIdNotices(previous => ({ ...previous, [provider]: '' }));
@@ -803,29 +975,75 @@ export default function SettingsSection() {
         : provider === 'calendar'
           ? 'google_calendar'
           : 'google_drive';
-      const preflight = await validateBeforeApply(
+      const clientIdChanged = provider === 'signin'
+          || reset
+          || googleClientIds[provider].trim() !== googleClientIdOriginals[provider].trim();
+      const secretKey = provider === 'signin' || reset || removeSecret
+          ? undefined
+          : googleClientSecretDrafts[provider].trim() || undefined;
+      if (!reset && !removeSecret && provider !== 'signin' && !clientIdChanged && secretKey === undefined) {
+          throw new Error('Change the Client ID or enter a new secret before saving.');
+      }
+      const preflight = provider !== 'signin' && (secretKey !== undefined || removeSecret)
+          ? null
+          : await validateBeforeApply(
         validationProvider,
         reset ? { useEnvironmentDefault: true } : { clientId: googleClientIds[provider] },
       );
       if (!await requestSettingsChangeApproval()) return;
       const result = reset
         ? await eventApi.resetGoogleClientId(provider)
-        : await eventApi.updateGoogleClientId(provider, googleClientIds[provider]);
+          : removeSecret
+          ? await eventApi.updateGoogleClientId(provider, undefined, '')
+            : provider === 'signin'
+              ? await eventApi.updateGoogleClientId(provider, googleClientIds[provider])
+              : secretKey === undefined
+                ? await eventApi.updateGoogleClientId(
+                  provider,
+                  clientIdChanged ? googleClientIds[provider] : undefined,
+                )
+                : await eventApi.updateGoogleClientId(
+                  provider,
+                  clientIdChanged ? googleClientIds[provider] : undefined,
+                  secretKey,
+                );
       if (!result.available) throw new Error('The Client ID setting could not be confirmed.');
       setGoogleClientIds(previous => ({ ...previous, [provider]: result.clientId }));
+      setGoogleClientIdOriginals(previous => ({ ...previous, [provider]: result.clientId }));
       setGoogleClientIdSources(previous => ({ ...previous, [provider]: result.source }));
+      if (provider !== 'signin') {
+        if (!reset) setGoogleClientSecretDrafts(previous => ({ ...previous, [provider]: '' }));
+        setGoogleClientSecretSources(previous => ({
+          ...previous,
+          [provider]: result.secretSource ?? (result.secretConfigured ? 'env' : 'missing'),
+        }));
+      }
       if (provider === 'signin') await loadOauth();
-      if (provider === 'drive') await loadGoogleDrive();
-      if (provider === 'calendar') await loadCalendar();
       const label = googleClientIdLabels[provider];
+      const validationNotice = preflight ? preApplyValidationNotice(preflight) : '';
+      const changedOneCredential = !reset
+          && !removeSecret
+          && provider !== 'signin'
+          && (clientIdChanged !== Boolean(secretKey));
+      const oneCredentialWarning = changedOneCredential
+          ? clientIdChanged
+            ? 'Only the Client ID was changed. Save its matching secret before reconnecting; a mismatched pair will be rejected.'
+            : 'Only the secret was changed. Confirm it belongs to the active Client ID before reconnecting.'
+          : '';
       setGoogleClientIdNotices(previous => ({
         ...previous,
         [provider]: reset
-          ? `${label} Client ID reset to its backend environment default. Existing authorization data was retained. ${preApplyValidationNotice(preflight)}`
+            ? `${label} Client ID reset to its backend environment default. Existing authorization data was retained. ${validationNotice}`
+            : removeSecret
+              ? `${label} saved secret removed; the backend environment fallback is now active if configured.`
           : provider === 'signin'
-            ? `${label} Client ID saved. A real Google sign-in is required to verify authorization. ${preApplyValidationNotice(preflight)}`
-            : `${label} Client ID saved for this integration only. Its pairing with the backend-only secret must be verified by connecting or reconnecting; existing authorization data was retained. ${preApplyValidationNotice(preflight)}`,
+            ? `${label} Client ID saved. A real Google sign-in is required to verify authorization. ${validationNotice}`
+              : `${label} credentials saved. ${oneCredentialWarning} ${validationNotice}`.trim(),
       }));
+      if (provider === 'drive' || provider === 'calendar') {
+          const status = provider === 'drive' ? await loadGoogleDrive() : await loadCalendar();
+          await checkGoogleCredentials(provider, Boolean(status?.reconnectRequired));
+      }
     } catch (caught) {
       setGoogleClientIdErrors(previous => ({
         ...previous,
@@ -834,6 +1052,13 @@ export default function SettingsSection() {
     } finally {
       setGoogleClientIdSaving(null);
     }
+  };
+
+  const changeGoogleClientSecret = (provider: 'drive' | 'calendar', value: string) => {
+    setGoogleClientSecretDrafts(previous => ({ ...previous, [provider]: value }));
+    setGoogleClientIdErrors(previous => ({ ...previous, [provider]: '' }));
+    setGoogleClientIdNotices(previous => ({ ...previous, [provider]: '' }));
+    setGoogleCredentialCheckMessages(previous => ({ ...previous, [provider]: '' }));
   };
 
   const validateGoogleClientId = async (provider: GoogleClientIdProvider) => {
@@ -853,36 +1078,48 @@ export default function SettingsSection() {
     }
   };
 
-  const saveRecaptcha = async (enabled: boolean, siteKey = recaptchaSiteKey, reset = false) => {
+  const saveRecaptcha = async (
+    enabled: boolean,
+    siteKey = recaptchaSiteKey,
+    reset = false,
+    secretKey?: string,
+  ) => {
     setRecaptchaSaving(true);
     setRecaptchaError('');
     setRecaptchaNotice('');
     try {
-      const preflight = enabled || siteKey.trim()
+      const preflight = !reset && (enabled || siteKey.trim())
         ? await validateBeforeApply('recaptcha', { siteKey })
         : null;
       if (!await requestSettingsChangeApproval()) return;
       const wasEnabled = recaptchaEnabled;
-      const result = await eventApi.updateRecaptchaSettings(enabled, siteKey);
+      const result = secretKey === undefined
+        ? await eventApi.updateRecaptchaSettings(enabled, reset ? '' : siteKey)
+        : await eventApi.updateRecaptchaSettings(enabled, reset ? '' : siteKey, secretKey);
       if (!result.available) throw new Error('The setting could not be confirmed. reCAPTCHA remains disabled.');
+      setRecaptchaSecretDraft('');
       setRecaptchaEnabled(result.enabled);
       const status = await eventApi.recaptchaSettings();
       if (!status.available) throw new Error('The saved reCAPTCHA setting could not be confirmed.');
-      const effectiveSiteKey = reset
-        ? status.siteKey?.trim() || import.meta.env.VITE_RECAPTCHA_SITE_KEY || ''
-        : status.siteKey?.trim() || siteKey.trim();
-      setRecaptchaSiteKey(effectiveSiteKey);
-      setRecaptchaConfigured(status.configured && Boolean(effectiveSiteKey));
+      const activeSiteKey = status.siteKey?.trim()
+        || import.meta.env.VITE_RECAPTCHA_SITE_KEY
+        || '';
+      setRecaptchaSiteKey(activeSiteKey);
+      setRecaptchaLoadedSiteKey(activeSiteKey);
+      setRecaptchaSecretConfigured(status.secretConfigured ?? status.configured);
+      setRecaptchaSecretSource(status.secretSource ?? ((status.secretConfigured ?? status.configured) ? 'env' : 'missing'));
       const statuses = await validateSavedIntegrations(['recaptcha']);
       const healthSummary = savedIntegrationSummary(statuses);
       if (reset) {
-        setRecaptchaNotice(`reCAPTCHA was reset to defaults. Login verification is disabled and the site key falls back to frontend configuration; the backend secret remains in RECAPTCHA_SECRET_KEY. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
+        setRecaptchaNotice(`The Admin site-key override was removed. Login now uses VITE_RECAPTCHA_SITE_KEY as its default; reCAPTCHA ${enabled ? 'remains enabled' : 'remains disabled'}. ${healthSummary}`);
+      } else if (secretKey === '') {
+        setRecaptchaNotice(`The saved Admin reCAPTCHA secret was removed. Login now uses the backend environment fallback, if configured. ${healthSummary}`);
       } else if (enabled !== wasEnabled) {
         setRecaptchaNotice(enabled
           ? `reCAPTCHA is now required on password login. Users must complete a configured checkbox before signing in. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`
           : `reCAPTCHA is no longer required on password login. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
       } else {
-        setRecaptchaNotice(`reCAPTCHA site key saved. ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
+        setRecaptchaNotice(`${secretKey ? 'reCAPTCHA settings saved.' : 'reCAPTCHA site key saved.'} ${preflight ? `${preApplyValidationNotice(preflight)} ` : ''}${healthSummary}`);
       }
     } catch (caught) {
       setRecaptchaError(caught instanceof Error ? caught.message : 'The setting could not be saved.');
@@ -910,11 +1147,11 @@ export default function SettingsSection() {
         setTileProviderApiKey('');
       }
       if (reset) {
-        setMapPickerNotice('Venue map picker was reset to its default hidden state and the unused tile-provider key was cleared.');
+        setMapPickerNotice('The location map preview was reset to its default hidden state and the unused tile-provider key was cleared.');
       } else if (value) {
-        setMapPickerNotice(`Venue map picker is now shown in the event form. ${preflight ? preApplyValidationNotice(preflight) : ''}`);
+        setMapPickerNotice(`The read-only location preview is now enabled in the event form. ${preflight ? preApplyValidationNotice(preflight) : ''}`);
       } else {
-        setMapPickerNotice('Venue map picker is hidden. Saved venues and manual entry remain available.');
+        setMapPickerNotice('The location map preview is hidden. Event coordinates still require a confirmed current GPS reading.');
       }
     } catch (caught) {
       setMapPickerError(caught instanceof Error ? caught.message : 'The setting could not be saved.');
@@ -1275,7 +1512,14 @@ export default function SettingsSection() {
                 </span>
               </div>
               <p className="mt-2 text-xs text-[#475569]">
-                Configuration: <strong>{status ? (status.configured ? 'Ready' : 'Not ready') : 'Unknown'}</strong>
+                {provider === 'recaptcha' ? 'Real-token verification: ' : 'Configuration: '}
+                <strong>
+                  {status
+                    ? provider === 'recaptcha'
+                      ? status.status === 'VALID' ? 'Verified' : 'Not yet verified'
+                      : status.configured ? 'Ready' : 'Not ready'
+                    : 'Unknown'}
+                </strong>
               </p>
               {provider === 'firebase_messaging' && <p className="mt-1 text-xs text-[#475569]">
                 Frontend config/VAPID: <strong>{firebaseWebConfigReady ? 'Ready' : 'Missing or invalid'}</strong>
@@ -1400,6 +1644,10 @@ export default function SettingsSection() {
         provider="calendar"
         value={googleClientIds.calendar}
         source={googleClientIdSources.calendar}
+        secretSource={googleClientSecretSources.calendar}
+        secretDraft={googleClientSecretDrafts.calendar}
+        credentialCheckMessage={googleCredentialCheckMessages.calendar}
+        verifyingCredentials={googleCredentialCheckInProgress === 'calendar'}
         loading={googleClientIdLoading.calendar}
         saving={googleClientIdSaving !== null}
         error={googleClientIdErrors.calendar}
@@ -1410,10 +1658,14 @@ export default function SettingsSection() {
           setGoogleClientIds(previous => ({ ...previous, calendar: value }));
           setGoogleClientIdErrors(previous => ({ ...previous, calendar: '' }));
           setGoogleClientIdNotices(previous => ({ ...previous, calendar: '' }));
+          setGoogleCredentialCheckMessages(previous => ({ ...previous, calendar: '' }));
         }}
+        onSecretChange={value => changeGoogleClientSecret('calendar', value)}
         onValidate={() => void validateGoogleClientId('calendar')}
         onSave={() => void saveGoogleClientId('calendar')}
         onReset={() => void saveGoogleClientId('calendar', true)}
+        onRemoveSecret={() => void saveGoogleClientId('calendar', false, true)}
+        onVerifyCredentials={() => void checkGoogleCredentials('calendar')}
         onRetry={() => void loadGoogleClientId('calendar')}
       />
       {!calendarLoading && !calendarIdConfigured && <p role="status" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">Set <code>GOOGLE_CALENDAR_ID</code> in the backend environment to the shared institutional Calendar ID, then restart the backend. Share that calendar with the intended <code>@buksu.edu.ph</code> users or Workspace group; include separately managed Student/Faculty domains if applicable. Until configured, events remain in the app and are not synced to an Admin’s private calendar.</p>}
@@ -1457,6 +1709,10 @@ export default function SettingsSection() {
         provider="drive"
         value={googleClientIds.drive}
         source={googleClientIdSources.drive}
+        secretSource={googleClientSecretSources.drive}
+        secretDraft={googleClientSecretDrafts.drive}
+        credentialCheckMessage={googleCredentialCheckMessages.drive}
+        verifyingCredentials={googleCredentialCheckInProgress === 'drive'}
         loading={googleClientIdLoading.drive}
         saving={googleClientIdSaving !== null}
         error={googleClientIdErrors.drive}
@@ -1467,10 +1723,14 @@ export default function SettingsSection() {
           setGoogleClientIds(previous => ({ ...previous, drive: value }));
           setGoogleClientIdErrors(previous => ({ ...previous, drive: '' }));
           setGoogleClientIdNotices(previous => ({ ...previous, drive: '' }));
+          setGoogleCredentialCheckMessages(previous => ({ ...previous, drive: '' }));
         }}
+        onSecretChange={value => changeGoogleClientSecret('drive', value)}
         onValidate={() => void validateGoogleClientId('drive')}
         onSave={() => void saveGoogleClientId('drive')}
         onReset={() => void saveGoogleClientId('drive', true)}
+        onRemoveSecret={() => void saveGoogleClientId('drive', false, true)}
+        onVerifyCredentials={() => void checkGoogleCredentials('drive')}
         onRetry={() => void loadGoogleClientId('drive')}
       />
       {driveLoading ? <p role="status" className="mt-4 text-sm text-[#64748B]">Checking Drive connection…</p>
@@ -1511,27 +1771,52 @@ export default function SettingsSection() {
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
       <h2 className="font-bold text-[#10203B]">reCAPTCHA on login</h2>
-      <p className="mt-1 text-sm leading-6 text-[#64748B]">When enabled, users must complete the configured checkbox before password sign-in. The saved Admin site key overrides the frontend environment default. The matching secret must be configured on the backend as <code>RECAPTCHA_SECRET_KEY</code>; it is never shown or accepted here.</p>
+      <p className="mt-1 text-sm leading-6 text-[#64748B]">When enabled, users must complete the reCAPTCHA v2 Checkbox before password sign-in. The saved Admin site key is active; VITE_RECAPTCHA_SITE_KEY is used only when no Admin override is saved.</p>
       {recaptchaLoading ? <p role="status" className="mt-4 text-sm text-[#64748B]">Loading settings…</p>
         : <label className="mt-5 flex items-center gap-3">
-          <input type="checkbox" checked={recaptchaEnabled} disabled={recaptchaSaving || Boolean(recaptchaError) || ((!recaptchaConfigured || !recaptchaSiteKey.trim()) && !recaptchaEnabled)} onChange={event => void saveRecaptcha(event.target.checked)} aria-label="Enable reCAPTCHA on login" />
+          <input type="checkbox" checked={recaptchaEnabled} disabled={recaptchaSaving || Boolean(recaptchaError) || (!recaptchaConfigured && !recaptchaEnabled)} onChange={event => void saveRecaptcha(event.target.checked)} aria-label="Enable reCAPTCHA on login" />
           <span className="text-sm font-semibold text-[#334155]">{recaptchaEnabled ? 'Enabled' : 'Disabled'}</span>
-          {!recaptchaConfigured && <span className="text-xs text-amber-700">A site key or backend secret is missing.</span>}
+          {!recaptchaConfigured && <span className="text-xs text-amber-700">Site key or backend secret is missing.</span>}
         </label>}
       {!recaptchaLoading && <div className="mt-5">
-        <label className="block text-sm font-semibold text-[#334155]" htmlFor="recaptcha-site-key">reCAPTCHA site key</label>
-        <div className="mt-2 flex flex-wrap gap-2">
-          <input
-            id="recaptcha-site-key"
-            className="min-w-0 flex-1 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
-            type="password"
-            value={recaptchaSiteKey}
-            onChange={event => setRecaptchaSiteKey(event.target.value)}
-            autoComplete="new-password"
-            spellCheck={false}
-            disabled={recaptchaSaving}
-            aria-label="reCAPTCHA site key"
-          />
+        <div className="grid gap-3 md:grid-cols-2">
+          <label className="block text-sm font-semibold text-[#334155]" htmlFor="recaptcha-site-key">
+            reCAPTCHA site key
+            <input
+              id="recaptcha-site-key"
+              className="mt-2 block w-full min-w-0 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm font-normal text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
+              type="password"
+              value={recaptchaSiteKey}
+              onChange={event => setRecaptchaSiteKey(event.target.value)}
+              autoComplete="new-password"
+              spellCheck={false}
+              disabled={recaptchaSaving}
+              aria-label="reCAPTCHA site key"
+            />
+          </label>
+          <label className="block text-sm font-semibold text-[#334155]" htmlFor="recaptcha-secret-key">
+            <span className="flex items-center justify-between gap-2">
+              <span>Secret key</span>
+              <span className="rounded-full border border-[#CBD5E1] bg-slate-50 px-2 py-1 text-[10px] font-bold text-[#475569]">
+                {recaptchaSecretSource === 'admin'
+                  ? 'Configured (admin)'
+                  : recaptchaSecretSource === 'env' ? 'Configured (.env)' : 'Not configured'}
+              </span>
+            </span>
+            <input
+              id="recaptcha-secret-key"
+              className="mt-2 block w-full min-w-0 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm font-normal text-[#10203B] outline-none focus:border-[#315A8A] focus:ring-2 focus:ring-[#315A8A]/20"
+              type="password"
+              value={recaptchaSecretDraft}
+              onChange={event => setRecaptchaSecretDraft(event.target.value)}
+              autoComplete="new-password"
+              spellCheck={false}
+              disabled={recaptchaSaving}
+              aria-label="reCAPTCHA secret key"
+            />
+          </label>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
           <button
             type="button"
             className="rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
@@ -1543,26 +1828,46 @@ export default function SettingsSection() {
           <button
             type="button"
             className="rounded-lg bg-[#10203B] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1E3A5F] disabled:opacity-50"
-            onClick={() => void saveRecaptcha(recaptchaEnabled, recaptchaSiteKey)}
+            onClick={() => void saveRecaptcha(recaptchaEnabled, recaptchaSiteKey, false, recaptchaSecretDraft.trim() ? recaptchaSecretDraft : undefined)}
             disabled={recaptchaSaving}
           >
-            Save site key
+            Save
           </button>
         </div>
-        {draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey }) && <p
-          role="status"
-          className={`mt-3 rounded-lg border p-3 text-xs leading-5 ${settingsNoticeClass(draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.status, draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.message)}`}
+        {(() => {
+          const validation = draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey });
+          return validation && <p
+            role="status"
+            className={`mt-3 rounded-lg border p-3 text-xs leading-5 ${settingsNoticeClass(validation.status, validation.message)}`}
+          >
+            Validation: {validation.status.replaceAll('_', ' ')} — {validation.message}
+          </p>;
+        })()}
+        <p className="mt-2 text-xs leading-5 text-[#64748B]">
+          The secret is write-only and stored encrypted. Configure <code>EVENT_QR_ENCRYPTION_KEY</code> on the backend before saving it. The <code>RECAPTCHA_SECRET_KEY</code> environment value is used as a fallback. Secret presence does not prove the pair is valid; only a successful real login CAPTCHA verification does.
+          {recaptchaSecretConfigured && <> The backend reports that a secret is present, but the pair still requires real-token verification.</>}
+        </p>
+        {recaptchaSecretSource === 'admin' && <button
+          type="button"
+          className="mt-3 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
+          onClick={() => void saveRecaptcha(recaptchaEnabled, recaptchaSiteKey, false, '')}
+          disabled={recaptchaSaving || Boolean(recaptchaError)}
         >
-          Validation: {draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.status.replaceAll('_', ' ')} — {draftValidationFor('recaptcha', { siteKey: recaptchaSiteKey })?.message}
-        </p>}
-        <p className="mt-2 text-xs leading-5 text-[#64748B]">The site key is masked in this field. Reset removes the Admin site-key override and restores the frontend environment default. Keep the matching secret in the backend environment as <code>RECAPTCHA_SECRET_KEY</code>.</p>
+          Remove saved secret
+        </button>}
+        {recaptchaSiteKey.trim() !== recaptchaLoadedSiteKey.trim()
+          && !recaptchaSecretDraft.trim()
+          && recaptchaSecretSource === 'missing'
+          && <p role="alert" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+            No secret is configured. Changing the site key without its matching secret may cause login verification to fail.
+          </p>}
         <button
           type="button"
           className="mt-3 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-semibold text-[#334155] hover:bg-slate-50 disabled:opacity-50"
-          onClick={() => void saveRecaptcha(false, '', true)}
+          onClick={() => void saveRecaptcha(recaptchaEnabled, '', true)}
           disabled={recaptchaSaving || Boolean(recaptchaError)}
         >
-          Reset reCAPTCHA to default
+          Reset to default
         </button>
       </div>}
       {recaptchaError && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{recaptchaError} <button className="ml-2 font-bold underline" onClick={() => void loadRecaptcha()}>Retry</button></p>}
@@ -1570,11 +1875,11 @@ export default function SettingsSection() {
     </div>
 
     <div className="max-w-3xl rounded-2xl border border-[#E2E3DF] bg-white p-5 shadow-sm">
-      <h2 className="font-bold text-[#10203B]">Leaflet venue map picker</h2>
-      <p className="mt-1 text-sm leading-6 text-[#64748B]">When enabled, the map picker is shown in the event form for choosing venue coordinates. When disabled, the map picker is hidden; saved-venue selection and manual venue name/coordinate entry keep working.</p>
+      <h2 className="font-bold text-[#10203B]">Read-only event location map preview</h2>
+      <p className="mt-1 text-sm leading-6 text-[#64748B]">When enabled, the event form shows a map only after a GPS reading is accepted and confirmed with Use my current location. Map clicks and place search cannot set coordinates; saved venues provide names only. When disabled, event coordinates can still be captured and confirmed, but the map preview is hidden.</p>
       {mapPickerLoading ? <p role="status" className="mt-4 text-sm text-[#64748B]">Loading settings…</p>
         : <label className="mt-5 flex items-center gap-3">
-          <input type="checkbox" checked={mapPickerEnabled} disabled={mapPickerSaving || Boolean(mapPickerError)} onChange={event => void saveMapPicker(event.target.checked)} aria-label="Enable venue map picker" />
+          <input type="checkbox" checked={mapPickerEnabled} disabled={mapPickerSaving || Boolean(mapPickerError)} onChange={event => void saveMapPicker(event.target.checked)} aria-label="Enable event location map preview" />
           <span className="text-sm font-semibold text-[#334155]">{mapPickerEnabled ? 'Enabled' : 'Disabled'}</span>
         </label>}
       {!mapPickerLoading && <div className="mt-5">

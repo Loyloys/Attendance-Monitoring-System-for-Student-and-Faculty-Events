@@ -13,26 +13,28 @@ export function createMongoRateLimitStore(collection) {
     { expireAfterSeconds: 0, name: 'traffic_limit_bucket_expiry' },
   );
 
+  const increment = async (key, windowMs, now = Date.now()) => {
+    await ready;
+    const window = Math.floor(now / windowMs);
+    const id = `${key}:${window}`;
+    const result = await collection.findOneAndUpdate(
+      { _id: id },
+      {
+        $inc: { hits: 1 },
+        $setOnInsert: { expiresAt: new Date((window + 2) * windowMs) },
+      },
+      { upsert: true, returnDocument: 'after' },
+    );
+    const bucket = result?.value ?? result;
+    if (!bucket || !Number.isSafeInteger(bucket.hits)) {
+      throw new Error('Rate-limit counter was not returned by MongoDB.');
+    }
+    return { hits: bucket.hits, resetAt: (window + 1) * windowMs };
+  };
+
   return {
     ready,
-    async increment(key, windowMs, now = Date.now()) {
-      await ready;
-      const window = Math.floor(now / windowMs);
-      const id = `${key}:${window}`;
-      const result = await collection.findOneAndUpdate(
-        { _id: id },
-        {
-          $inc: { hits: 1 },
-          $setOnInsert: { expiresAt: new Date((window + 2) * windowMs) },
-        },
-        { upsert: true, returnDocument: 'after' },
-      );
-      const bucket = result?.value ?? result;
-      if (!bucket || !Number.isSafeInteger(bucket.hits)) {
-        throw new Error('Rate-limit counter was not returned by MongoDB.');
-      }
-      return { hits: bucket.hits, resetAt: (window + 1) * windowMs };
-    },
+    increment,
     async consumeBurst(key, capacity, refillWindowMs, now = Date.now()) {
       await ready;
       if (!Number.isSafeInteger(capacity) || capacity < 1
@@ -40,68 +42,74 @@ export function createMongoRateLimitStore(collection) {
         throw new Error('Rate-limit burst settings must be positive integers.');
       }
 
-      const currentTokens = {
-        $min: [
-          capacity,
-          {
-            $add: [
-              { $ifNull: ['$tokens', capacity] },
-              {
-                $multiply: [
-                  {
-                    $max: [
-                      0,
-                      { $subtract: [now, { $ifNull: ['$updatedAt', now] }] },
-                    ],
-                  },
-                  capacity / refillWindowMs,
-                ],
-              },
-            ],
-          },
-        ],
-      };
-      const canConsume = { $gte: [currentTokens, 1] };
-      // The stable-key atomic bucket catches sensitive-route boundary bursts without adding reads to every API request.
-      const result = await collection.findOneAndUpdate(
-        { _id: `burst:${key}` },
-        [{
-          $set: {
-            tokens: {
-              $cond: [
-                canConsume,
-                { $subtract: [currentTokens, 1] },
-                currentTokens,
-              ],
-            },
-            updatedAt: new Date(now),
-            expiresAt: new Date(now + refillWindowMs * 2),
-            lastAllowed: canConsume,
-          },
-        }],
-        { upsert: true, returnDocument: 'after' },
-      );
-      const bucket = result?.value ?? result;
-      if (!bucket || typeof bucket.tokens !== 'number' || typeof bucket.lastAllowed !== 'boolean') {
-        throw new Error('Rate-limit burst counter was not returned by MongoDB.');
+      const id = `burst:${key}`;
+      const expiresAt = new Date(now + refillWindowMs * 2);
+
+      // Compare-and-set updates keep the token bucket atomic without requiring MongoDB update pipelines.
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        let bucket = await collection.findOne({ _id: id });
+        if (!bucket) {
+          try {
+            const result = await collection.findOneAndUpdate(
+              { _id: id },
+              { $setOnInsert: { tokens: capacity, updatedAt: new Date(now), expiresAt } },
+              { upsert: true, returnDocument: 'after' },
+            );
+            bucket = result?.value ?? result;
+          } catch (error) {
+            if (error?.code === 11000) continue;
+            throw error;
+          }
+        }
+        if (!bucket || typeof bucket.tokens !== 'number' || !(bucket.updatedAt instanceof Date)) {
+          throw new Error('Rate-limit burst counter was not returned by MongoDB.');
+        }
+
+        const elapsedMs = Math.max(0, now - bucket.updatedAt.getTime());
+        const tokens = Math.min(capacity, bucket.tokens + elapsedMs * capacity / refillWindowMs);
+        const allowed = tokens >= 1;
+        const remaining = allowed ? tokens - 1 : tokens;
+
+        if (allowed) {
+          const result = await collection.findOneAndUpdate(
+            { _id: id, tokens: bucket.tokens, updatedAt: bucket.updatedAt },
+            { $set: { tokens: remaining, updatedAt: new Date(now), expiresAt } },
+            { returnDocument: 'after' },
+          );
+          const updated = result?.value ?? result;
+          if (!updated) continue;
+        }
+
+        return {
+          allowed,
+          remaining,
+          retryAfterSeconds: Math.max(
+            1,
+            Math.ceil((1 - remaining) / (capacity / refillWindowMs) / 1_000),
+          ),
+          resetAfterSeconds: Math.max(
+            1,
+            Math.ceil((capacity - remaining) / (capacity / refillWindowMs) / 1_000),
+          ),
+        };
       }
-      const retryAfterSeconds = Math.max(
-        1,
-        Math.ceil((1 - bucket.tokens) / (capacity / refillWindowMs) / 1_000),
-      );
-      const resetAfterSeconds = Math.max(
-        1,
-        Math.ceil((capacity - bucket.tokens)
-          / (capacity / refillWindowMs) / 1_000),
-      );
-      return {
-        allowed: bucket.lastAllowed,
-        remaining: bucket.tokens,
-        retryAfterSeconds,
-        resetAfterSeconds,
-      };
+
+      throw new Error('Rate-limit burst counter could not be updated after retries.');
     },
   };
+}
+
+function logRateLimitStoreFailure(group, error) {
+  const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(error.name)
+    ? error.name
+    : 'Error';
+  const code = Number.isSafeInteger(error?.code) ? error.code : undefined;
+  console.error(JSON.stringify({
+    event: 'rate_limit_store_failure',
+    group,
+    errorName: name,
+    ...(code === undefined ? {} : { errorCode: code }),
+  }));
 }
 
 export async function configureRateLimitCollection(collection) {
@@ -264,6 +272,7 @@ export async function enforceRateLimitIdentity(request, {
     }
   } catch (error) {
     if (error instanceof AppError) throw error;
+    logRateLimitStoreFailure(group, error);
     throw getRateLimitError(503, 5);
   }
 }
@@ -372,7 +381,8 @@ export function createRateLimiter({
         response.set(header, value);
       }
       return next();
-    } catch {
+    } catch (error) {
+      logRateLimitStoreFailure(group, error);
       response.set('Retry-After', '5');
       response.set('Cache-Control', 'no-store');
       return response.status(503).json({

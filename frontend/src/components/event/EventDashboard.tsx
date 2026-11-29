@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CalendarDays, CheckCircle2, Clock3, MapPin, QrCode, Ticket, TrendingUp } from 'lucide-react';
 import type { AuthUser, EventRecord, PersonalAttendanceData } from '../../types/eventAttendance';
 import { eventDateLabel, eventTimeLabel } from '../../utils/eventTime';
+import { eventStatusLabel } from '../../utils/eventLabels';
 import GoogleCalendarLink from './GoogleCalendarLink';
 import { eventApi } from '../../data/eventApi';
 
@@ -67,7 +68,7 @@ export default function EventDashboard({ user, events, attendance, onNavigate, o
           {upcoming.slice(0, 4).map(event => <div key={event.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E2E3DF] bg-[#FAF9F5] p-4">
             <div><p className="font-semibold text-[#10203B]">{event.name}</p><p className="mt-1 flex flex-wrap gap-3 text-xs text-[#64748B]"><span className="inline-flex items-center gap-1"><CalendarDays size={12} />{dateLabel(event.starts_at)}</span><span className="inline-flex items-center gap-1"><Clock3 size={12} />{timeLabel(event.starts_at)}</span><span className="inline-flex items-center gap-1"><MapPin size={12} />{event.venue}</span></p></div>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-sky-700">{event.status}</span>
+              <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-sky-700">{eventStatusLabel(event.status)}</span>
             </div>
           </div>)}
           {!upcoming.length && <p className="py-8 text-center text-sm text-[#64748B]">No upcoming events are published.</p>}
